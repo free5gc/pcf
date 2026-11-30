@@ -2,6 +2,8 @@ package context
 
 import (
 	"slices"
+	"sync"
+	"time"
 
 	"github.com/free5gc/openapi/models"
 )
@@ -87,4 +89,127 @@ func (policy *UeSmPolicyData) RemoveAccessNetworkInfoTrigger() {
 				return trigger == models.Pcf_SMPolCtrl_PolicyControlRequestTrigger_AN_INFO
 			})
 	}
+}
+
+// appSessionDeletion tracks the deletion of an AF session, which may have to wait for the
+// access network information requested at deletion (TS 29.514 clause 4.2.4.6).
+type appSessionDeletion struct {
+	mu        sync.Mutex
+	deleting  bool
+	aniReport chan models.Pcf_PolAuth_EventsNotification
+	// access network information required at deletion
+	reqAnis []models.Pcf_PolAuth_RequiredAccessInfo
+
+	// terminated by the PCF, waiting to be deleted (TS 29.514 clause 4.2.5.3)
+	terminated     bool
+	terminationAni *models.Pcf_PolAuth_EventsNotification
+	cleanup        *time.Timer
+}
+
+// MarkDeleting marks the AF session as being deleted: it is no longer accessible to the
+// NF service consumer. It returns false if the session is already being deleted.
+// With waitAni, the returned channel receives the access network information reported by
+// the SMF, see DeliverAccessNetworkInfo.
+func (appSession *AppSessionData) MarkDeleting(waitAni bool) (
+	aniReport <-chan models.Pcf_PolAuth_EventsNotification, ok bool,
+) {
+	d := &appSession.deletion
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.deleting {
+		return nil, false
+	}
+	d.deleting = true
+	if waitAni {
+		d.aniReport = make(chan models.Pcf_PolAuth_EventsNotification, 1)
+	}
+	return d.aniReport, true
+}
+
+// Deleting reports whether the AF session is being deleted.
+func (appSession *AppSessionData) Deleting() bool {
+	d := &appSession.deletion
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.deleting
+}
+
+// RequireAccessNetworkInfo records the access network information the deletion of the AF session
+// waits for, see MarkDeleting.
+func (appSession *AppSessionData) RequireAccessNetworkInfo(reqAnis []models.Pcf_PolAuth_RequiredAccessInfo) {
+	d := &appSession.deletion
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.reqAnis = reqAnis
+}
+
+// WaitingAccessNetworkInfo returns the access network information the deletion of the AF session
+// waits for, and false if no deletion waits.
+func (appSession *AppSessionData) WaitingAccessNetworkInfo() (reqAnis []models.Pcf_PolAuth_RequiredAccessInfo,
+	waiting bool,
+) {
+	d := &appSession.deletion
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.reqAnis, d.aniReport != nil
+}
+
+// DeliverAccessNetworkInfo hands the access network information reported by the SMF to the
+// deletion of the AF session waiting for it. It returns false if no deletion is waiting.
+func (appSession *AppSessionData) DeliverAccessNetworkInfo(report models.Pcf_PolAuth_EventsNotification) bool {
+	d := &appSession.deletion
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.aniReport == nil {
+		return false
+	}
+	d.aniReport <- report // buffered: a deletion waits for one report only
+	d.aniReport = nil
+	return true
+}
+
+// MarkTerminated marks the AF session as terminated by the PCF because its PDU session is terminated
+// (TS 29.514 clause 4.2.5.3): it is no longer accessible to the NF service consumer, except to
+// delete it. ani is the access network information the SMF provided at the termination of the PDU
+// session, if any. cleanup runs after timeout unless the AF session is deleted before, see
+// TakeTermination. It returns false if the AF session is already being deleted.
+func (appSession *AppSessionData) MarkTerminated(ani *models.Pcf_PolAuth_EventsNotification,
+	timeout time.Duration, cleanup func(),
+) bool {
+	d := &appSession.deletion
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.deleting {
+		return false
+	}
+	d.deleting = true
+	d.terminated = true
+	d.terminationAni = ani
+	d.cleanup = time.AfterFunc(timeout, cleanup)
+	return true
+}
+
+// Terminated reports whether the AF session is terminated by the PCF and not deleted yet.
+func (appSession *AppSessionData) Terminated() bool {
+	d := &appSession.deletion
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.terminated
+}
+
+// TakeTermination claims the deletion of an AF session terminated by the PCF. It returns the
+// access network information provided by the SMF, and false if the AF session is not terminated
+// or its deletion is already claimed.
+func (appSession *AppSessionData) TakeTermination() (ani *models.Pcf_PolAuth_EventsNotification, ok bool) {
+	d := &appSession.deletion
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if !d.terminated {
+		return nil, false
+	}
+	d.terminated = false
+	if d.cleanup != nil {
+		d.cleanup.Stop()
+	}
+	return d.terminationAni, true
 }

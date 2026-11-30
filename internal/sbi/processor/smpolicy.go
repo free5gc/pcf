@@ -520,6 +520,7 @@ func newQosDataWithQosFlowMap(qosFlow map[string]interface{}) *models.Pcf_SMPolC
 func (p *Processor) HandleDeleteSmPolicyContextRequest(
 	c *gin.Context,
 	smPolicyId string,
+	deleteData *models.Pcf_SMPolCtrl_SmPolicyDeleteData,
 ) {
 	logger.SmPolicyLog.Infof("Handle DeleteSmPolicyContext")
 
@@ -559,18 +560,8 @@ func (p *Processor) HandleDeleteSmPolicyContextRequest(
 	ue.DeleteSmPolicy(smPolicyId)
 	logger.SmPolicyLog.Tracef("SMPolicy smPolicyID[%s] DELETE", smPolicyId)
 
-	// Release related App Session
-	terminationInfo := models.Pcf_PolAuth_TerminationInfo{
-		TermCause: models.Pcf_PolAuth_TerminationCause_PDU_SESSION_TERMINATION,
-	}
-	for appSessionID := range smPolicy.AppSessions {
-		if val, exist := pcfSelf.AppSessionPool.Load(appSessionID); exist {
-			appSession := val.(*pcf_context.AppSessionData)
-			p.SendAppSessionTermination(appSession, terminationInfo)
-			pcfSelf.AppSessionPool.Delete(appSessionID)
-			logger.SmPolicyLog.Tracef("SMPolicy[%s] DELETE Related AppSession[%s]", smPolicyId, appSessionID)
-		}
-	}
+	// Release related App Session (subclause 4.2.5.3 in TS29514)
+	p.terminateAppSessions(smPolicy, deleteData)
 
 	for _, ratingGroup := range ue.RatingGroupData[smPolicyId] {
 		pcfSelf.RatingGroupIdGenerator.FreeID(int64(ratingGroup))
@@ -1010,6 +1001,10 @@ func (p *Processor) HandleUpdateSmPolicyContextRequest(
 		afEventsNotification.EvNotifs = append(afEventsNotification.EvNotifs, afNotif)
 	}
 	if afEventsNotification.EvNotifs != nil {
+		// Resume deletions waiting for access network information once this request is answered,
+		// as they go on modifying the SM policy.
+		resumeDeletions := acceptAccessNetworkInfoForDeletions(p.Context(), smPolicy, afEventsNotification)
+		defer resumeDeletions()
 		p.sendSmPolicyRelatedAppSessionNotification(
 			smPolicy, afEventsNotification, request.AccuUsageReports, successRules, failRules)
 	}
@@ -1047,6 +1042,10 @@ func (p *Processor) sendSmPolicyRelatedAppSessionNotification(smPolicy *pcf_cont
 	for appSessionId := range smPolicy.AppSessions {
 		if val, exist := p.Context().AppSessionPool.Load(appSessionId); exist {
 			appSession := val.(*pcf_context.AppSessionData)
+			if appSession.Deleting() {
+				// No more notifications, see acceptAccessNetworkInfoForDeletions
+				continue
+			}
 			if len(appSession.Events) == 0 {
 				continue
 			}
