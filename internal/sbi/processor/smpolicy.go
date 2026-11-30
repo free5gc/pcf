@@ -979,39 +979,14 @@ func (p *Processor) HandleUpdateSmPolicyContextRequest(
 		}
 	}
 
-	var successRules, failRules []models.Pcf_SMPolCtrl_RuleReport
-	for _, rule := range request.RuleReports {
-		if rule.RuleStatus == models.Pcf_SMPolCtrl_RuleStatus_ACTIVE {
-			successRules = append(successRules, rule)
-		} else {
-			failRules = append(failRules, rule)
-			// release fail pccRules in SmPolicy
-			for _, pccRuleID := range rule.PccRuleIds {
-				if err := smPolicy.RemovePccRule(pccRuleID, nil); err != nil {
-					logger.SmPolicyLog.Warnf(
-						"SM Policy Notification about failed installing PccRule[%s]", err.Error())
-				}
-			}
-		}
-	}
-	if len(failRules) > 0 {
-		afNotif := models.Pcf_PolAuth_AfEventNotification{
-			Event: models.Pcf_PolAuth_AfEvent_FAILED_RESOURCES_ALLOCATION,
-		}
-		afEventsNotification.EvNotifs = append(afEventsNotification.EvNotifs, afNotif)
-	}
-	if afEventsNotification.EvNotifs != nil {
-		// Resume deletions waiting for access network information once this request is answered,
-		// as they go on modifying the SM policy.
-		resumeDeletions := acceptAccessNetworkInfoForDeletions(p.Context(), smPolicy, afEventsNotification)
-		defer resumeDeletions()
-		p.sendSmPolicyRelatedAppSessionNotification(
-			smPolicy, afEventsNotification, request.AccuUsageReports, successRules, failRules)
-	}
-	if slices.Contains(request.RepPolicyCtrlReqTriggers, models.Pcf_SMPolCtrl_PolicyControlRequestTrigger_AN_INFO) {
-		// The report answers the request of access network information (subclause 4.2.4.9 in TS29512)
-		p.refreshAccessNetworkInfoRequest(smPolicy)
-	}
+	// PCC Rule Error Report (subclause 4.2.4.15 in TS29512), notified with the other AF events; an
+	// access network information report answers its request (subclause 4.2.4.9 in TS29512).
+	resumeDeletions := p.handleRuleReports(smPolicy, afEventsNotification, request.AccuUsageReports,
+		request.RuleReports, slices.Contains(request.RepPolicyCtrlReqTriggers,
+			models.Pcf_SMPolCtrl_PolicyControlRequestTrigger_AN_INFO))
+	// Resume deletions waiting for access network information once this request is answered,
+	// as they go on modifying the SM policy.
+	defer resumeDeletions()
 
 	if errCause != "" {
 		problemDetail := util.GetProblemDetail(errCause, util.ERROR_TRIGGER_EVENT)
@@ -1035,10 +1010,27 @@ func (p *Processor) HandleUpdateSmPolicyContextRequest(
 	c.JSON(http.StatusOK, smPolicyDecision)
 }
 
-func (p *Processor) sendSmPolicyRelatedAppSessionNotification(smPolicy *pcf_context.UeSmPolicyData,
+// appSessionNotification is an event notification to send to the AF of an AF session.
+type appSessionNotification struct {
+	appSession   *pcf_context.AppSessionData
+	notification models.Pcf_PolAuth_EventsNotification
+}
+
+// sendAppSessionNotifications sends the event notifications to the AFs, without the lock of the
+// SM policy held.
+func (p *Processor) sendAppSessionNotifications(notifications []appSessionNotification) {
+	for _, n := range notifications {
+		p.SendAppSessionEventNotification(n.appSession, n.notification)
+	}
+}
+
+// smPolicyRelatedAppSessionNotifications returns the event notifications of the AF sessions of the
+// SM policy for the events they subscribed to. The caller holds smPolicy.ReportsMu.
+func (p *Processor) smPolicyRelatedAppSessionNotifications(smPolicy *pcf_context.UeSmPolicyData,
 	notification models.Pcf_PolAuth_EventsNotification, usageReports []models.Pcf_SMPolCtrl_AccuUsageReport,
 	successRules, failRules []models.Pcf_SMPolCtrl_RuleReport,
-) {
+) []appSessionNotification {
+	var notifications []appSessionNotification
 	for appSessionId := range smPolicy.AppSessions {
 		if val, exist := p.Context().AppSessionPool.Load(appSessionId); exist {
 			appSession := val.(*pcf_context.AppSessionData)
@@ -1057,57 +1049,9 @@ func (p *Processor) sendSmPolicyRelatedAppSessionNotification(smPolicy *pcf_cont
 						sessionNotif.AccessType = notification.AccessType
 						sessionNotif.RatType = notification.RatType
 					case models.Pcf_PolAuth_AfEvent_FAILED_RESOURCES_ALLOCATION:
-						failItem := models.Pcf_PolAuth_ResourcesAllocationInfo{
-							McResourcStatus: models.Pcf_PolAuth_MediaComponentResourcesStatus_INACTIVE,
-						}
-						flows := make(map[int32]models.Pcf_PolAuth_Flows)
-						for _, report := range failRules {
-							for _, pccRuleId := range report.PccRuleIds {
-								if key, exist := appSession.PccRuleIdMapToCompId[pccRuleId]; exist {
-									items := strings.Split(key, "-")
-									if items[0] != "appId" {
-										compN, err := strconv.Atoi(items[0])
-										if err != nil {
-											logger.SmPolicyLog.Errorf("strconv Atoi error %+v", err)
-										}
-										compN32 := int32(compN)
-										if len(items) == 1 {
-											// Comp
-											flow := models.Pcf_PolAuth_Flows{
-												MedCompN: compN32,
-											}
-											failItem.Flows = append(failItem.Flows, flow)
-										} else if len(items) == 2 {
-											// have subComp
-											fNum, err := strconv.Atoi(items[1])
-											if err != nil {
-												logger.SmPolicyLog.Errorf("strconv Atoi error %+v", err)
-											}
-											fNum32 := int32(fNum)
-
-											flow, exist := flows[compN32]
-											if !exist {
-												flow = models.Pcf_PolAuth_Flows{
-													MedCompN: compN32,
-													FNums:    []int32{fNum32},
-												}
-											} else {
-												flow.FNums = append(flow.FNums, fNum32)
-											}
-											flows[compN32] = flow
-										}
-									}
-									// Release related resource
-									delete(appSession.PccRuleIdMapToCompId, pccRuleId)
-									delete(appSession.RelatedPccRuleIds, key)
-								}
-							}
-						}
-						for _, flow := range flows {
-							failItem.Flows = append(failItem.Flows, flow)
-						}
-						if failItem.Flows != nil {
-							sessionNotif.FailedResourcAllocReports = append(sessionNotif.FailedResourcAllocReports, failItem)
+						reports := failedResourcesAllocationReports(appSession, failRules)
+						if reports != nil {
+							sessionNotif.FailedResourcAllocReports = append(sessionNotif.FailedResourcAllocReports, reports...)
 						} else {
 							continue
 						}
@@ -1216,10 +1160,11 @@ func (p *Processor) sendSmPolicyRelatedAppSessionNotification(smPolicy *pcf_cont
 				}
 			}
 			if sessionNotif.EvNotifs != nil {
-				p.SendAppSessionEventNotification(appSession, sessionNotif)
+				notifications = append(notifications, appSessionNotification{appSession, sessionNotif})
 			}
 		}
 	}
+	return notifications
 }
 
 func (p *Processor) SendSMPolicyUpdateNotification(
@@ -1240,11 +1185,21 @@ func (p *Processor) SendSMPolicyUpdateNotification(
 	switch err.(type) {
 	case openapi.GenericOpenAPIError:
 		logger.SmPolicyLog.Warnf("SM Policy Update Notification Error[%s]", err.Error())
+		// The SMF could not install the PCC rules (subclause 4.2.3.2 in TS29512)
+		if ruleReports := notificationRuleReports(err); len(ruleReports) != 0 {
+			p.handleNotificationRuleReports(request.ResourceUri, ruleReports)
+		}
 	case error:
 		logger.SmPolicyLog.Warnf("SM Policy Update Notification Failed[%s]", err.Error())
 	case nil:
 		logger.SmPolicyLog.Tracef("SM Policy Update Notification Success")
-		if rsp != nil {
+		if rsp == nil || rsp.CreateSMPolicySmPolicyUpdateNotificationResponse200 == nil {
+			break
+		}
+		if reports := rsp.CreateSMPolicySmPolicyUpdateNotificationResponse200.PartialSuccessReports; reports != nil {
+			// The SMF could install only some of the PCC rules (subclause 4.2.3.2 in TS29512)
+			p.handleNotificationPartialSuccess(request, reports)
+		} else {
 			// Access network information in the UeCampingRep (subclause 4.2.3.10 in TS29512)
 			p.handleNotificationAccessNetworkInfo(request, rsp.CreateSMPolicySmPolicyUpdateNotificationResponse200)
 		}
