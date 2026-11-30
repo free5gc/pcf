@@ -984,16 +984,14 @@ func (p *Processor) HandleUpdateSmPolicyContextRequest(
 		}
 	}
 
+	// PCC Rule Error Report (subclause 4.2.4.15 in TS29512), notified with the other AF events; an
+	// access network information report answers its request (subclause 4.2.4.9 in TS29512).
+	resumeDeletions := p.handleRuleReports(smPolicy, afEventsNotification, request.AccuUsageReports,
+		request.RuleReports, slices.Contains(request.RepPolicyCtrlReqTriggers,
+			models.Pcf_SMPolCtrl_PolicyControlRequestTrigger_AN_INFO))
 	// Resume deletions waiting for access network information once this request is answered,
 	// as they go on modifying the SM policy.
-	resumeDeletions := acceptAccessNetworkInfoForDeletions(p.Context(), smPolicy, afEventsNotification)
 	defer resumeDeletions()
-	// PCC Rule Error Report (subclause 4.2.4.15 in TS29512), notified with the other AF events
-	p.handleRuleReports(smPolicy, afEventsNotification, request.AccuUsageReports, request.RuleReports)
-	if slices.Contains(request.RepPolicyCtrlReqTriggers, models.Pcf_SMPolCtrl_PolicyControlRequestTrigger_AN_INFO) {
-		// The report answers the request of access network information (subclause 4.2.4.9 in TS29512)
-		p.refreshAccessNetworkInfoRequest(smPolicy)
-	}
 
 	if errCause != "" {
 		problemDetail := util.GetProblemDetail(errCause, util.ERROR_TRIGGER_EVENT)
@@ -1029,19 +1027,6 @@ func (p *Processor) HandleUpdateSmPolicyContextRequest(
 type appSessionNotification struct {
 	appSession   *pcf_context.AppSessionData
 	notification models.Pcf_PolAuth_EventsNotification
-}
-
-// sendSmPolicyRelatedAppSessionNotification notifies the AF sessions of the SM policy of the
-// events they subscribed to, see smPolicyRelatedAppSessionNotifications.
-func (p *Processor) sendSmPolicyRelatedAppSessionNotification(smPolicy *pcf_context.UeSmPolicyData,
-	notification models.Pcf_PolAuth_EventsNotification, usageReports []models.Pcf_SMPolCtrl_AccuUsageReport,
-	successRules, failRules []models.Pcf_SMPolCtrl_RuleReport,
-) {
-	smPolicy.ReportsMu.Lock()
-	notifications := p.smPolicyRelatedAppSessionNotifications(
-		smPolicy, notification, usageReports, successRules, failRules)
-	smPolicy.ReportsMu.Unlock()
-	p.sendAppSessionNotifications(notifications)
 }
 
 // sendAppSessionNotifications sends the event notifications to the AFs, without the lock of the

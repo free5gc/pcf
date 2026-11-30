@@ -189,15 +189,22 @@ func imsSbiSupported(appSession *pcf_context.AppSessionData) bool {
 // The AF sessions all PCC rules of which are no longer active are requested to be deleted
 // (TS 29.514 clause 4.2.5.3).
 //
+// afEventsNotification may also report access network information (ANI_REPORT): the AF sessions
+// being deleted that wait for it accept it, and, with refreshAni, the request of access network
+// information is refreshed (TS 29.512 clause 4.2.4.9). The returned function delivers it to those
+// AF sessions, which go on with their deletion: the caller calls it once done with the SM policy.
+//
 // The reports of the SMF for the same SM policy may be handled concurrently (in the background for
 // the answers to SM policy update notifications): the SM policy and its AF sessions are read and
 // modified under smPolicy.ReportsMu, and the AFs are requested after it is released.
 func (p *Processor) handleRuleReports(smPolicy *pcf_context.UeSmPolicyData,
 	afEventsNotification models.Pcf_PolAuth_EventsNotification,
 	accuUsageReports []models.Pcf_SMPolCtrl_AccuUsageReport, ruleReports []models.Pcf_SMPolCtrl_RuleReport,
-) {
+	refreshAni bool,
+) (resumeDeletions func()) {
 	successRules, failRules := splitRuleReports(ruleReports)
 	smPolicy.ReportsMu.Lock()
+	resumeDeletions = acceptAccessNetworkInfoForDeletions(p.Context(), smPolicy, afEventsNotification)
 	var terminations []appSessionTermination
 	if len(failRules) > 0 {
 		terminations = appSessionsWithAllRulesFailed(p.Context(), smPolicy, failRules)
@@ -211,6 +218,9 @@ func (p *Processor) handleRuleReports(smPolicy *pcf_context.UeSmPolicyData,
 			smPolicy, afEventsNotification, accuUsageReports, successRules, failRules)
 	}
 	removeFailedPccRules(smPolicy, failRules)
+	if refreshAni {
+		p.refreshAccessNetworkInfoRequest(smPolicy)
+	}
 	smPolicy.ReportsMu.Unlock()
 
 	p.sendAppSessionNotifications(notifications)
@@ -223,6 +233,7 @@ func (p *Processor) handleRuleReports(smPolicy *pcf_context.UeSmPolicyData,
 			appSession.AppSessionId, termination.cause)
 		p.SendAppSessionTermination(appSession, models.Pcf_PolAuth_TerminationInfo{TermCause: termination.cause})
 	}
+	return resumeDeletions
 }
 
 // notificationRuleReports returns the PCC rule reports of the ErrorReport the SMF answered an SM
@@ -252,7 +263,7 @@ func (p *Processor) handleNotificationRuleReports(
 		return
 	}
 
-	p.handleRuleReports(smPolicy, models.Pcf_PolAuth_EventsNotification{}, nil, ruleReports)
+	p.handleRuleReports(smPolicy, models.Pcf_PolAuth_EventsNotification{}, nil, ruleReports, false)()
 }
 
 // handleNotificationPartialSuccess handles the "200 OK" answer of the SMF to an SM policy update
