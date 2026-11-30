@@ -188,11 +188,16 @@ func imsSbiSupported(appSession *pcf_context.AppSessionData) bool {
 // afEventsNotification if it has events, then the PCC rules that are no longer active are removed.
 // The AF sessions all PCC rules of which are no longer active are requested to be deleted
 // (TS 29.514 clause 4.2.5.3).
+//
+// The reports of the SMF for the same SM policy may be handled concurrently (in the background for
+// the answers to SM policy update notifications): the SM policy and its AF sessions are read and
+// modified under smPolicy.ReportsMu, and the AFs are requested after it is released.
 func (p *Processor) handleRuleReports(smPolicy *pcf_context.UeSmPolicyData,
 	afEventsNotification models.Pcf_PolAuth_EventsNotification,
 	accuUsageReports []models.Pcf_SMPolCtrl_AccuUsageReport, ruleReports []models.Pcf_SMPolCtrl_RuleReport,
 ) {
 	successRules, failRules := splitRuleReports(ruleReports)
+	smPolicy.ReportsMu.Lock()
 	var terminations []appSessionTermination
 	if len(failRules) > 0 {
 		terminations = appSessionsWithAllRulesFailed(p.Context(), smPolicy, failRules)
@@ -200,11 +205,15 @@ func (p *Processor) handleRuleReports(smPolicy *pcf_context.UeSmPolicyData,
 			Event: models.Pcf_PolAuth_AfEvent_FAILED_RESOURCES_ALLOCATION,
 		})
 	}
+	var notifications []appSessionNotification
 	if afEventsNotification.EvNotifs != nil {
-		p.sendSmPolicyRelatedAppSessionNotification(
+		notifications = p.smPolicyRelatedAppSessionNotifications(
 			smPolicy, afEventsNotification, accuUsageReports, successRules, failRules)
 	}
 	removeFailedPccRules(smPolicy, failRules)
+	smPolicy.ReportsMu.Unlock()
+
+	p.sendAppSessionNotifications(notifications)
 	for _, termination := range terminations {
 		appSession := termination.appSession
 		if appSession.AppSessionContext == nil || appSession.AppSessionContext.AscReqData == nil {

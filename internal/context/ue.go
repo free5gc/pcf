@@ -76,6 +76,9 @@ type UeAMPolicyData struct {
 
 type UeSmPolicyData struct {
 	InfluenceDataMu sync.Mutex
+	// ReportsMu serializes the handling of the reports of the SMF for the SM policy (PCC rule
+	// reports, access network information), which read and modify its PCC rules and AF sessions
+	ReportsMu sync.Mutex
 
 	// PduSessionId    int32
 	// DNN             string
