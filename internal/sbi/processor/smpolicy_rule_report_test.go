@@ -476,3 +476,34 @@ func TestSMPolicyNotificationRuleReportsHandledConcurrently(t *testing.T) {
 	defer af.mu.Unlock()
 	require.Equal(t, models.Pcf_PolAuth_TerminationCause_ALL_SDF_DEACTIVATION, af.termination.TermCause)
 }
+
+// Access network information and PCC rule failures reported for the same SM policy are handled one
+// at a time too: refreshing the request of access network information reads the PCC rules of the
+// AF sessions that the failure handling removes (run with -race).
+func TestSMPolicyNotificationAccessNetworkInfoAndRuleReportsHandledConcurrently(t *testing.T) {
+	openapi.InterceptInnerHttp2Client(t, false)
+	gock.Flush()
+	t.Cleanup(gock.Off)
+	p, smPolicy, appSession := newRuleReportTestPCF(t, ruleReportPccRule, "PccRule-3")
+	appSession.Events[models.Pcf_PolAuth_AfEvent_ANI_REPORT] = models.Pcf_PolAuth_AfNotifMethod_ONE_TIME
+	appSession.AppSessionContext.AscReqData.EvSubsc = &models.Pcf_PolAuth_EventsSubscReqData{
+		ReqAnis: []models.Pcf_PolAuth_RequiredAccessInfo{models.Pcf_PolAuth_RequiredAccessInfo_UE_TIME_ZONE},
+	}
+	interceptAfRequests(t)
+
+	var wg sync.WaitGroup
+	for range 5 {
+		wg.Go(func() {
+			p.handleNotificationAccessNetworkInfo(ruleReportNotification(),
+				&models.CreateSMPolicySmPolicyUpdateNotificationResponse200{UeTimeZone: "+08:00"})
+		})
+	}
+	wg.Go(func() {
+		p.handleNotificationRuleReports(ruleReportNotification().ResourceUri,
+			[]models.Pcf_SMPolCtrl_RuleReport{inactiveRuleReport(ruleReportPccRule)})
+	})
+	wg.Wait()
+
+	require.NotContains(t, smPolicy.PolicyDecision.PccRules, ruleReportPccRule)
+	require.Contains(t, smPolicy.PolicyDecision.PccRules, "PccRule-3")
+}
