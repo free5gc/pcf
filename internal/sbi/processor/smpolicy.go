@@ -1012,10 +1012,40 @@ func (p *Processor) HandleUpdateSmPolicyContextRequest(
 	c.JSON(http.StatusOK, smPolicyDecision)
 }
 
+// appSessionNotification is an event notification to send to the AF of an AF session.
+type appSessionNotification struct {
+	appSession   *pcf_context.AppSessionData
+	notification models.Pcf_PolAuth_EventsNotification
+}
+
+// sendSmPolicyRelatedAppSessionNotification notifies the AF sessions of the SM policy of the
+// events they subscribed to, see smPolicyRelatedAppSessionNotifications.
 func (p *Processor) sendSmPolicyRelatedAppSessionNotification(smPolicy *pcf_context.UeSmPolicyData,
 	notification models.Pcf_PolAuth_EventsNotification, usageReports []models.Pcf_SMPolCtrl_AccuUsageReport,
 	successRules, failRules []models.Pcf_SMPolCtrl_RuleReport,
 ) {
+	smPolicy.ReportsMu.Lock()
+	notifications := p.smPolicyRelatedAppSessionNotifications(
+		smPolicy, notification, usageReports, successRules, failRules)
+	smPolicy.ReportsMu.Unlock()
+	p.sendAppSessionNotifications(notifications)
+}
+
+// sendAppSessionNotifications sends the event notifications to the AFs, without the lock of the
+// SM policy held.
+func (p *Processor) sendAppSessionNotifications(notifications []appSessionNotification) {
+	for _, n := range notifications {
+		p.SendAppSessionEventNotification(n.appSession, n.notification)
+	}
+}
+
+// smPolicyRelatedAppSessionNotifications returns the event notifications of the AF sessions of the
+// SM policy for the events they subscribed to. The caller holds smPolicy.ReportsMu.
+func (p *Processor) smPolicyRelatedAppSessionNotifications(smPolicy *pcf_context.UeSmPolicyData,
+	notification models.Pcf_PolAuth_EventsNotification, usageReports []models.Pcf_SMPolCtrl_AccuUsageReport,
+	successRules, failRules []models.Pcf_SMPolCtrl_RuleReport,
+) []appSessionNotification {
+	var notifications []appSessionNotification
 	for appSessionId := range smPolicy.AppSessions {
 		if val, exist := p.Context().AppSessionPool.Load(appSessionId); exist {
 			appSession := val.(*pcf_context.AppSessionData)
@@ -1145,10 +1175,11 @@ func (p *Processor) sendSmPolicyRelatedAppSessionNotification(smPolicy *pcf_cont
 				}
 			}
 			if sessionNotif.EvNotifs != nil {
-				p.SendAppSessionEventNotification(appSession, sessionNotif)
+				notifications = append(notifications, appSessionNotification{appSession, sessionNotif})
 			}
 		}
 	}
+	return notifications
 }
 
 func (p *Processor) SendSMPolicyUpdateNotification(

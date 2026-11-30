@@ -447,3 +447,32 @@ func TestSMPolicyNotificationPartialSuccessAllRulesFail(t *testing.T) {
 	require.Equal(t, models.Pcf_PolAuth_TerminationCause_ALL_SDF_DEACTIVATION, af.termination.TermCause)
 	require.Empty(t, smPolicy.PolicyDecision.PccRules)
 }
+
+// The answers of the SMF to two SM policy update notifications for the same SM policy are handled
+// concurrently in the background: their PCC rule reports are handled one at a time, so that each
+// sees the PCC rules and AF sessions the other modifies (run with -race).
+func TestSMPolicyNotificationRuleReportsHandledConcurrently(t *testing.T) {
+	openapi.InterceptInnerHttp2Client(t, false)
+	gock.Flush()
+	t.Cleanup(gock.Off)
+	p, smPolicy, appSession := newRuleReportTestPCF(t, ruleReportPccRule, "PccRule-3")
+	af := interceptAfRequests(t)
+
+	var wg sync.WaitGroup
+	for _, pccRuleID := range []string{ruleReportPccRule, "PccRule-3"} {
+		wg.Go(func() {
+			p.handleNotificationRuleReports(ruleReportNotification().ResourceUri,
+				[]models.Pcf_SMPolCtrl_RuleReport{inactiveRuleReport(pccRuleID)})
+		})
+	}
+	wg.Wait()
+
+	require.Empty(t, smPolicy.PolicyDecision.PccRules)
+	require.Empty(t, appSession.RelatedPccRuleIds)
+	// Each report notifies the AF of its PCC rule; the last one, seeing no PCC rule left, requests
+	// the deletion of the AF session.
+	require.ElementsMatch(t, []string{"/notify/notify", "/notify/notify", "/terminate"}, af.received())
+	af.mu.Lock()
+	defer af.mu.Unlock()
+	require.Equal(t, models.Pcf_PolAuth_TerminationCause_ALL_SDF_DEACTIVATION, af.termination.TermCause)
+}
