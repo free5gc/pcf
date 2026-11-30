@@ -46,28 +46,39 @@ func (creation *smPolicyCreation) allocateRatingGroup() (int64, error) {
 }
 
 func (creation *smPolicyCreation) putChargingData(data map[string]interface{}, ratingGroup int32, strength int) error {
+	copyFilter, err := insertSessionChargingData(creation.ue.Supi, data, ratingGroup, strength)
+	// Record ownership even on failure so rollback can target the same document
+	// when the server does not acknowledge the write.
+	creation.chargingCopies = append(creation.chargingCopies, copyFilter)
+	if err != nil {
+		// A timed-out insert can still take effect after the rollback command,
+		// and an existing copy belongs to someone else: never reuse the group.
+		creation.retainedRatingGroup = int64(ratingGroup)
+	}
+	return err
+}
+
+// insertSessionChargingData stores a per-session copy of a charging template
+// under a new _id. The returned filter identifies exactly that copy and is valid
+// even when an error is returned, so callers can roll it back.
+func insertSessionChargingData(
+	supi string, data map[string]interface{}, ratingGroup int32, strength int,
+) (bson.M, error) {
 	id := primitive.NewObjectID()
 	data["_id"] = id
-	data["ueId"] = creation.ue.Supi
+	data["ueId"] = supi
 	data["ratingGroup"] = ratingGroup
-	filter := bson.M{"ueId": creation.ue.Supi, "ratingGroup": ratingGroup}
+	filter := bson.M{"ueId": supi, "ratingGroup": ratingGroup}
+	copyFilter := bson.M{"_id": id, "ueId": supi, "ratingGroup": ratingGroup}
 
-	// Record ownership before the insert so rollback can target the same document
-	// even when the server does not acknowledge the write.
-	creation.chargingCopies = append(creation.chargingCopies, bson.M{
-		"_id": id, "ueId": creation.ue.Supi, "ratingGroup": ratingGroup,
-	})
 	existed, err := mongoapi.RestfulAPIPutOneNotUpdate(chargingDataColl, filter, data, strength)
 	if err != nil {
-		// A timed-out insert can still take effect after the rollback command.
-		creation.retainedRatingGroup = int64(ratingGroup)
-		return err
+		return copyFilter, err
 	}
 	if existed {
-		creation.retainedRatingGroup = int64(ratingGroup)
-		return fmt.Errorf("charging data already exists for rating group %d", ratingGroup)
+		return copyFilter, fmt.Errorf("charging data already exists for rating group %d", ratingGroup)
 	}
-	return nil
+	return copyFilter, nil
 }
 
 func (creation *smPolicyCreation) rollback() {

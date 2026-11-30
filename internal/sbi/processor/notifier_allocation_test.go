@@ -49,6 +49,7 @@ func TestInfluenceNotificationAllocation(t *testing.T) {
 		{"successful_update", "existing", 3, false, true, ""},
 		{"panic_after_transfer", "existing", 3, false, false, "response"},
 		{"invalid_charging_after_reservation", "new", 3, false, false, "charging"},
+		{"charging_write_failure", "new", 3, false, false, "write"},
 	} {
 		mt.Run(tc.name, func(mt *mtest.T) {
 			gin.SetMode(gin.TestMode)
@@ -169,6 +170,17 @@ func TestInfluenceNotificationAllocation(t *testing.T) {
 					mt.AddMockResponses(find(), mtest.CreateSuccessResponse(bson.E{Key: "n", Value: 1}))
 				}
 			}
+			if tc.fault == "write" {
+				mt.AddMockResponses(
+					find(), mtest.CreateSuccessResponse(bson.E{Key: "n", Value: 1}),
+					find(), mtest.CreateWriteConcernErrorResponse(mtest.WriteConcernError{
+						Code: 64, Message: "injected write acknowledgement failure",
+					}),
+					// Rollback deletes both copies; the unacknowledged one may still land.
+					mtest.CreateSuccessResponse(bson.E{Key: "n", Value: 1}),
+					mtest.CreateSuccessResponse(bson.E{Key: "n", Value: 0}),
+				)
+			}
 			response := httptest.NewRecorder()
 			c, _ := gin.CreateTestContext(response)
 			if tc.fault == "response" {
@@ -224,7 +236,7 @@ func TestInfluenceNotificationAllocation(t *testing.T) {
 				if tc.invalidLast {
 					wantStatus, wantCause = http.StatusBadRequest, util.ERROR_REQUEST_PARAMETERS
 				}
-				if tc.fault == "charging" {
+				if tc.fault == "charging" || tc.fault == "write" {
 					wantCause = "SYSTEM_FAILURE"
 				}
 				var problem models.ProblemDetails
@@ -246,6 +258,25 @@ func TestInfluenceNotificationAllocation(t *testing.T) {
 				}
 				if calls.Load() != 0 {
 					mt.Fatal("failed batch notified SMF")
+				}
+				if tc.fault == "write" {
+					deletes := 0
+					for _, event := range mt.GetAllStartedEvents() {
+						if event.CommandName == "delete" {
+							deletes++
+						}
+					}
+					if deletes != 2 {
+						mt.Fatalf("rollback issued %d deletes, want 2", deletes)
+					}
+					// Rating group 3 may still own an unacknowledged copy.
+					if id, allocErr := generator.Allocate(); allocErr != nil || id != 2 {
+						mt.Fatalf("expected rating group 2 to be freed: %d %v", id, allocErr)
+					}
+					if _, allocErr := generator.Allocate(); allocErr == nil {
+						mt.Fatal("rating group with an uncertain charging copy was freed")
+					}
+					return
 				}
 				for _, event := range mt.GetAllStartedEvents() {
 					if event.CommandName != "find" {
