@@ -48,15 +48,23 @@ func snapshotSmPolicyDecision(
 	return snapshot, nil
 }
 
-// updatedSmPolicyDecision returns the policies of decision that changed since before was taken:
-// the attributes that changed and, for the maps of policies, the entries that were added or
-// changed, and the removed ones set to null. It is empty if no policy changed.
+// nullableAttributes are the SmPolicyDecision attributes, other than the maps, that are nullable:
+// set to null, the attribute provided previously is removed, e.g. "policyCtrlReqTriggers" set to
+// null withdraws all the policy control request triggers (TS 29.512 clause 4.2.6.4).
+var nullableAttributes = map[string]bool{
+	"policyCtrlReqTriggers": true,
+}
+
+// updatedSmPolicyDecision returns the JSON encoding of the policies of decision that changed since
+// before was taken: the attributes that changed and, for the maps of policies, the entries that
+// were added or changed, and the removed ones set to null. The nullable attributes that were
+// removed are set to null. It is an empty object if no policy changed.
 //
-// An attribute other than a map that was removed cannot be signalled, as the data model of
-// SmPolicyDecision does not encode null values for it; it is left out.
+// It is encoded here rather than with the data model of SmPolicyDecision, which cannot encode null
+// for the attributes other than the maps.
 func updatedSmPolicyDecision(
 	before smPolicyDecisionSnapshot, decision *models.Pcf_SMPolCtrl_SmPolicyDecision,
-) (*models.Pcf_SMPolCtrl_SmPolicyDecision, error) {
+) (json.RawMessage, error) {
 	after, err := snapshotSmPolicyDecision(decision)
 	if err != nil {
 		return nil, err
@@ -79,7 +87,14 @@ func updatedSmPolicyDecision(
 		}
 	}
 	for name, previous := range before {
-		if _, exists := after[name]; exists || !removableMapAttributes[name] {
+		if _, exists := after[name]; exists {
+			continue
+		}
+		if nullableAttributes[name] {
+			updated[name] = json.RawMessage("null")
+			continue
+		}
+		if !removableMapAttributes[name] {
 			continue
 		}
 		entries, entriesErr := updatedMapEntries(previous, nil)
@@ -91,18 +106,7 @@ func updatedSmPolicyDecision(
 		}
 	}
 
-	update := new(models.Pcf_SMPolCtrl_SmPolicyDecision)
-	if len(updated) == 0 {
-		return update, nil
-	}
-	encoded, err := json.Marshal(updated)
-	if err != nil {
-		return nil, err
-	}
-	if err = json.Unmarshal(encoded, update); err != nil {
-		return nil, err
-	}
-	return update, nil
+	return json.Marshal(updated)
 }
 
 // updatedMapEntries returns the entries of the JSON object after that were added or changed

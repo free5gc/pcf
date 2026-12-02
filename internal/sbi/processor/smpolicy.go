@@ -1015,7 +1015,7 @@ func (p *Processor) HandleUpdateSmPolicyContextRequest(
 	if snapshotErr == nil {
 		updated, err := updatedSmPolicyDecision(decisionBefore, smPolicyDecision)
 		if err == nil {
-			c.JSON(http.StatusOK, updated)
+			c.Data(http.StatusOK, "application/json", updated)
 			return
 		}
 		logger.SmPolicyLog.Warnf("SM policy decision update failed, the whole decision is returned: %v", err)

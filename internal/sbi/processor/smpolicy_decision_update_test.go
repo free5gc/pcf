@@ -1,7 +1,6 @@
 package processor
 
 import (
-	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -41,24 +40,43 @@ func TestUpdatedSmPolicyDecision(t *testing.T) {
 
 	updated, err := updatedSmPolicyDecision(before, decision)
 	require.NoError(t, err)
-	require.Equal(t, &models.Pcf_SMPolCtrl_SmPolicyDecision{
-		PccRules: map[string]*models.Pcf_SMPolCtrl_PccRule{
-			"modified": {PccRuleId: "modified", Precedence: 21},
-			"removed":  nil,
-			"added":    {PccRuleId: "added", Precedence: 40},
+	// The removed entries are set to null (TS 29.512 clause 4.2.6).
+	require.JSONEq(t, `{
+		"pccRules": {
+			"modified": {"pccRuleId": "modified", "precedence": 21},
+			"removed": null,
+			"added": {"pccRuleId": "added", "precedence": 40}
 		},
-		QosDecs: map[string]*models.Pcf_SMPolCtrl_QosData{"qos-removed": nil},
+		"qosDecs": {"qos-removed": null},
+		"policyCtrlReqTriggers": ["PLMN_CH", "AN_INFO"]
+	}`, string(updated))
+}
+
+// All the policy control request triggers withdrawn: "policyCtrlReqTriggers" is set to null
+// (TS 29.512 clause 4.2.6.4).
+func TestUpdatedSmPolicyDecisionTriggersWithdrawn(t *testing.T) {
+	decision := &models.Pcf_SMPolCtrl_SmPolicyDecision{
 		PolicyCtrlReqTriggers: []models.Pcf_SMPolCtrl_PolicyControlRequestTrigger{
-			models.Pcf_SMPolCtrl_PolicyControlRequestTrigger_PLMN_CH,
 			models.Pcf_SMPolCtrl_PolicyControlRequestTrigger_AN_INFO,
 		},
-	}, updated)
-
-	// The removed entries are encoded as null (TS 29.512 clause 4.2.6).
-	encoded, err := json.Marshal(updated)
+		LastReqRuleData: []models.Pcf_SMPolCtrl_RequestedRuleData{{
+			RefPccRuleIds: []string{"rule"},
+			ReqData: []models.Pcf_SMPolCtrl_RequestedRuleDataType{
+				models.Pcf_SMPolCtrl_RequestedRuleDataType_USER_LOC_INFO,
+			},
+		}},
+		SuppFeat: "2F",
+	}
+	before, err := snapshotSmPolicyDecision(decision)
 	require.NoError(t, err)
-	require.Contains(t, string(encoded), `"removed":null`)
-	require.Contains(t, string(encoded), `"qos-removed":null`)
+
+	decision.PolicyCtrlReqTriggers = decision.PolicyCtrlReqTriggers[:0] // empty: left out when encoded
+	decision.LastReqRuleData = nil
+
+	updated, err := updatedSmPolicyDecision(before, decision)
+	require.NoError(t, err)
+	// lastReqRuleData is not nullable: it is left out.
+	require.JSONEq(t, `{"policyCtrlReqTriggers": null}`, string(updated))
 }
 
 // Without any change, the decision is empty (TS 29.512 clause 4.2.4.2, NOTE 5).
@@ -72,7 +90,7 @@ func TestUpdatedSmPolicyDecisionUnchanged(t *testing.T) {
 
 	updated, err := updatedSmPolicyDecision(before, decision)
 	require.NoError(t, err)
-	require.Equal(t, &models.Pcf_SMPolCtrl_SmPolicyDecision{}, updated)
+	require.JSONEq(t, `{}`, string(updated))
 }
 
 func updateSmPolicyWithRuleReport(t *testing.T, p *Processor, report models.Pcf_SMPolCtrl_RuleReport) string {
