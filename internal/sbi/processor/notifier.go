@@ -74,11 +74,7 @@ func (p *Processor) HandleInfluenceDataUpdateNotify(
 		ChargingIdGenerator: storedPolicy.ChargingIdGenerator,
 		TrafficInfluence:    deepcopy.Copy(storedPolicy.TrafficInfluence).(*pcf_context.TrafficInfluenceState),
 	}
-	type reservation struct {
-		id       int64
-		charging map[string]interface{}
-	}
-	var reservations []reservation
+	var reservations []influenceReservation
 	transferred := 0
 	defer func() {
 		for _, item := range reservations[transferred:] {
@@ -129,11 +125,12 @@ func (p *Processor) HandleInfluenceDataUpdateNotify(
 					"dnn":    "",
 					"filter": "",
 				}
-				chargingInterface, err := mongoapi.RestfulAPIGetOne(chargingDataColl, filterCharging, 2)
+				chargingInterface, online, err := loadChargingTemplate(filterCharging, 2)
 				if err != nil {
-					logger.SmPolicyLog.Errorf("Fail to get charging data to mongoDB err: %+v", err)
-					chgData = nil
-				} else if chargingInterface != nil {
+					sendChargingDataError(c, err)
+					return
+				}
+				if chargingInterface != nil {
 					rg, err1 := p.Context().RatingGroupIdGenerator.Allocate()
 					if err1 != nil {
 						logger.SmPolicyLog.Error("rating group allocate error")
@@ -142,21 +139,14 @@ func (p *Processor) HandleInfluenceDataUpdateNotify(
 						c.JSON(int(problemDetails.Status), problemDetails)
 						return
 					}
-					reservations = append(reservations, reservation{id: rg, charging: chargingInterface})
+					reservations = append(reservations, influenceReservation{id: rg, charging: chargingInterface})
 					chgData = &models.Pcf_SMPolCtrl_ChargingData{
 						ChgId:          util.GetChgId(smPolicy.ChargingIdGenerator),
 						RatingGroup:    int32(rg),
 						ReportingLevel: models.Pcf_SMPolCtrl_ReportingLevel_RAT_GR_LEVEL,
 						MeteringMethod: models.Pcf_SMPolCtrl_MeteringMethod_VOLUME,
-					}
-
-					switch chargingInterface["chargingMethod"].(string) {
-					case "Online":
-						chgData.Online = true
-						chgData.Offline = false
-					case "Offline":
-						chgData.Online = false
-						chgData.Offline = true
+						Online:         online,
+						Offline:        !online,
 					}
 
 					chargingInterface["ratingGroup"] = chgData.RatingGroup
@@ -175,11 +165,21 @@ func (p *Processor) HandleInfluenceDataUpdateNotify(
 		}
 	}
 	decision := util.TrafficInfluencePolicyChanges(storedPolicy.PolicyDecision, smPolicy.PolicyDecision)
+	// Write every session charging copy before publishing any rating group: a
+	// rating group without its copy would make CHF fail every charging request.
+	var written []bson.M
 	for _, item := range reservations {
 		logger.SmPolicyLog.Tracef("put ratingGroup[%d] for [%s] to MongoDB", item.id, ue.Supi)
-		if _, err := mongoapi.RestfulAPIPutOne(chargingDataColl, item.charging, item.charging, 2); err != nil {
+		copyFilter, err := insertSessionChargingData(ue.Supi, item.charging, int32(item.id), 2)
+		written = append(written, copyFilter)
+		if err != nil {
 			logger.SmPolicyLog.Errorf("Fail to put charging data to mongoDB err: %+v", err)
+			p.rollbackInfluenceChargingData(written, &reservations)
+			sendChargingDataError(c, err)
+			return
 		}
+	}
+	for _, item := range reservations {
 		if ue.RatingGroupData == nil {
 			ue.RatingGroupData = make(map[string][]int32)
 		}
@@ -199,6 +199,40 @@ func (p *Processor) HandleInfluenceDataUpdateNotify(
 		p.SendSMPolicyUpdateNotification(smPolicy.PolicyContext.NotificationUri, &smPolicyNotification)
 	}
 	c.Status(http.StatusNoContent)
+}
+
+// influenceReservation is a rating group allocated by one influence notification
+// together with the charging template copied for it.
+type influenceReservation struct {
+	id       int64
+	charging map[string]interface{}
+}
+
+// rollbackInfluenceChargingData removes the session charging copies written by
+// a failed influence notification batch. Rating groups whose copy may still
+// exist (failed or unacknowledged delete) are dropped from reservations so the
+// deferred cleanup does not free them for reuse.
+func (p *Processor) rollbackInfluenceChargingData(written []bson.M, reservations *[]influenceReservation) {
+	unsafe := make(map[int64]struct{})
+	for i, filter := range written {
+		group := int64(filter["ratingGroup"].(int32))
+		if err := mongoapi.RestfulAPIDeleteOne(chargingDataColl, filter); err != nil {
+			logger.SmPolicyLog.Errorf("Failed to clean up charging data after influence notify failure: %v", err)
+			unsafe[group] = struct{}{}
+		}
+		// The last write failed: it may still apply later, or another document
+		// already owns this rating group.
+		if i == len(written)-1 {
+			unsafe[group] = struct{}{}
+		}
+	}
+	kept := (*reservations)[:0]
+	for _, item := range *reservations {
+		if _, skip := unsafe[item.id]; !skip {
+			kept = append(kept, item)
+		}
+	}
+	*reservations = kept
 }
 
 func getInfluenceID(resUri string) string {
