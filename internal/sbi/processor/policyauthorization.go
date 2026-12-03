@@ -554,11 +554,12 @@ func (p *Processor) postAppSessCtxProcedure(appSessCtx *models.Pcf_PolAuth_AppSe
 	locationHeader := util.GetResourceUri(models.Nrf_NFMgmt_ServiceName_NPCF_POLICYAUTHORIZATION, appSessID)
 	logger.PolicyAuthLog.Infof("App Session Id[%s] Create", appSessID)
 	// Send Notification to SMF
-	if updateSMpolicy {
+	allocationDecision := requestRuleAllocationReports(smPolicy.PolicyDecision, &data)
+	if updateSMpolicy || allocationDecision != smPolicy.PolicyDecision {
 		smPolicyID := fmt.Sprintf("%s-%d", ue.Supi, smPolicy.PolicyContext.PduSessionId)
 		notification := models.Pcf_SMPolCtrl_SmPolicyNotification{
 			ResourceUri:      util.GetResourceUri(models.Nrf_NFMgmt_ServiceName_NPCF_SMPOLICYCONTROL, smPolicyID),
-			SmPolicyDecision: smPolicy.PolicyDecision,
+			SmPolicyDecision: allocationDecision,
 		}
 		go p.SendSMPolicyUpdateNotification(smPolicy.PolicyContext.NotificationUri, &notification)
 	}
@@ -1045,11 +1046,12 @@ func (p *Processor) HandleModAppSessionContext(
 	smPolicy.ArrangeExistEventSubscription()
 
 	// Send Notification to SMF
-	if updateSMpolicy {
+	allocationDecision := requestRuleAllocationReports(smPolicy.PolicyDecision, appSession)
+	if updateSMpolicy || allocationDecision != smPolicy.PolicyDecision {
 		smPolicyID := fmt.Sprintf("%s-%d", smPolicy.PcfUe.Supi, smPolicy.PolicyContext.PduSessionId)
 		notification := models.Pcf_SMPolCtrl_SmPolicyNotification{
 			ResourceUri:      util.GetResourceUri(models.Nrf_NFMgmt_ServiceName_NPCF_SMPOLICYCONTROL, smPolicyID),
-			SmPolicyDecision: smPolicy.PolicyDecision,
+			SmPolicyDecision: allocationDecision,
 		}
 		go p.SendSMPolicyUpdateNotification(smPolicy.PolicyContext.NotificationUri, &notification)
 		logger.PolicyAuthLog.Tracef("Send SM Policy[%s] Update Notification", smPolicyID)
@@ -1262,11 +1264,12 @@ func (p *Processor) HandleUpdateEventsSubscContext(
 	changed := appSession.SmPolicyData.ArrangeExistEventSubscription()
 
 	// Send Notification to SMF
-	if updataSmPolicy || changed {
+	allocationDecision := requestRuleAllocationReports(smPolicy.PolicyDecision, appSession)
+	if updataSmPolicy || changed || allocationDecision != smPolicy.PolicyDecision {
 		smPolicyID := fmt.Sprintf("%s-%d", smPolicy.PcfUe.Supi, smPolicy.PolicyContext.PduSessionId)
 		notification := models.Pcf_SMPolCtrl_SmPolicyNotification{
 			ResourceUri:      util.GetResourceUri(models.Nrf_NFMgmt_ServiceName_NPCF_SMPOLICYCONTROL, smPolicyID),
-			SmPolicyDecision: smPolicy.PolicyDecision,
+			SmPolicyDecision: allocationDecision,
 		}
 		go p.SendSMPolicyUpdateNotification(smPolicy.PolicyContext.NotificationUri, &notification)
 		logger.PolicyAuthLog.Tracef("Send SM Policy[%s] Update Notification", smPolicyID)
