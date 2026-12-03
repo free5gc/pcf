@@ -2,9 +2,12 @@ package processor
 
 import (
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"testing"
+	"time"
 
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/require"
@@ -192,4 +195,107 @@ func TestN5FlowDescriptionsUseDownlinkOrientationOnN7(t *testing.T) {
 		_, _, err := flowDescFromN5toN7(invalid)
 		require.Error(t, err)
 	}
+}
+
+// Follow media replacement all the way to the N7 notification, then delete the AF session.
+func TestMediaReplacementReportsRemovedRules(t *testing.T) {
+	notifications := make(chan models.Pcf_SMPolCtrl_SmPolicyNotification, 8)
+	server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var notification models.Pcf_SMPolCtrl_SmPolicyNotification
+		if err := json.NewDecoder(r.Body).Decode(&notification); err != nil {
+			t.Error(err)
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		notifications <- notification
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	protocols := new(http.Protocols)
+	protocols.SetHTTP1(true)
+	protocols.SetUnencryptedHTTP2(true)
+	server.Config.Protocols = protocols
+	server.Start()
+	t.Cleanup(server.Close)
+	p, session := newAniTestSession(t, noNetLocSuppFeat, noNetLocSuppFeat)
+	policy := session.SmPolicyData
+	policy.PolicyContext.NotificationUri = server.URL
+	policy.PccRuleIdGenerator = 1
+	policy.PackFiltMapToPccRuleId = make(map[string]string)
+	session.RelatedPccRuleIds = make(map[string]string)
+	session.PccRuleIdMapToCompId = make(map[string]string)
+
+	media := func(flow int32, port int) *models.Pcf_PolAuth_MediaComponentRm {
+		return &models.Pcf_PolAuth_MediaComponentRm{
+			MedCompN: 1,
+			MedSubComps: map[string]*models.Pcf_PolAuth_MediaSubComponentRm{
+				strconv.Itoa(int(flow)): {FNum: flow, FDescs: []string{
+					fmt.Sprintf("permit in 17 from 10.60.0.1 to 10.100.200.50 %d", port),
+					fmt.Sprintf("permit out 17 from 10.100.200.50 %d to 10.60.0.1", port),
+				}},
+			},
+		}
+	}
+	// Seed an existing media/PCC rule, as created by the initial AF request.
+	initial := transferMedCompRmToMedComp(media(7, 5201))
+	flow := initial.MedSubComps["7"]
+	rule, problem := handleMediaSubComponent(policy, initial, &flow, 9, nil)
+	require.Nil(t, problem)
+	session.AppSessionContext.AscReqData.MedComponents = map[string]models.Pcf_PolAuth_MediaComponent{"1": *initial}
+	session.RelatedPccRuleIds["1-7"] = rule.PccRuleId
+	session.PccRuleIdMapToCompId[rule.PccRuleId] = "1-7"
+	previous := rule.PccRuleId
+	receive := func() *models.Pcf_SMPolCtrl_SmPolicyDecision {
+		t.Helper()
+		select {
+		case notification := <-notifications:
+			return notification.SmPolicyDecision
+		case <-time.After(3 * time.Second):
+			t.Fatal("missing N7 update notification")
+			return nil
+		}
+	}
+	modify := func(component *models.Pcf_PolAuth_MediaComponentRm) *models.Pcf_SMPolCtrl_SmPolicyDecision {
+		t.Helper()
+		response := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(response)
+		p.HandleModAppSessionContext(c, aniTestAppSessionID, models.Pcf_PolAuth_AppSessionContextUpdateData{
+			MedComponents: map[string]*models.Pcf_PolAuth_MediaComponentRm{"1": component},
+			EvSubsc: &models.Pcf_PolAuth_EventsSubscReqDataRm{Events: []models.Pcf_PolAuth_AfEventSubscription{{
+				Event: models.Pcf_PolAuth_AfEvent_SUCCESSFUL_RESOURCES_ALLOCATION,
+			}}},
+		})
+		require.Equal(t, http.StatusOK, response.Code, response.Body.String())
+		return receive()
+	}
+	for _, id := range []int32{8, 9} {
+		decision := modify(media(id, 5200+int(id)))
+		require.Contains(t, decision.PccRules, previous, "omission would retain the old SMF rule")
+		require.Nil(t, decision.PccRules[previous])
+		require.NotContains(t, policy.PolicyDecision.PccRules, previous, "tombstones belong only in notifications")
+		key := "1-" + strconv.Itoa(int(id))
+		current := session.RelatedPccRuleIds[key]
+		require.NotEmpty(t, current)
+		require.NotNil(t, decision.PccRules[current])
+		require.Len(t, policy.PolicyDecision.PccRules, 1)
+		require.Contains(t, session.AppSessionContext.AscReqData.MedComponents["1"].MedSubComps, strconv.Itoa(int(id)))
+		previous = current
+	}
+	decision := modify(nil)
+	require.Contains(t, decision.PccRules, previous)
+	require.Nil(t, decision.PccRules[previous])
+	require.Empty(t, policy.PolicyDecision.PccRules)
+	require.Empty(t, session.RelatedPccRuleIds)
+	require.NotContains(t, session.AppSessionContext.AscReqData.MedComponents, "1")
+	// Reinstall, then exercise the ordinary AF DELETE after a replacement history.
+	modify(media(10, 5210))
+	current := session.RelatedPccRuleIds["1-10"]
+	require.NotEmpty(t, current)
+	response := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(response)
+	p.HandleDeleteAppSessionContext(c, aniTestAppSessionID, nil)
+	require.Contains(t, []int{http.StatusOK, http.StatusNoContent}, response.Code, response.Body.String())
+	decision = receive()
+	require.Contains(t, decision.PccRules, current)
+	require.Nil(t, decision.PccRules[current])
+	require.Empty(t, policy.PolicyDecision.PccRules)
 }

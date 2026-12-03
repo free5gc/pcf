@@ -782,6 +782,8 @@ func (p *Processor) HandleModAppSessionContext(
 	// Event Subscription
 	eventSubs := make(map[models.Pcf_PolAuth_AfEvent]models.Pcf_PolAuth_AfNotifMethod)
 	updateSMpolicy := false
+	deletedMediaRules := models.Pcf_SMPolCtrl_SmPolicyDecision{}
+	updatedMedia := make(map[string]*models.Pcf_PolAuth_MediaComponent)
 
 	if appSessionContextUpdateData.MedComponents != nil {
 		precedence := getAvailablePrecedence(smPolicy.PolicyDecision.PccRules)
@@ -793,7 +795,8 @@ func (p *Processor) HandleModAppSessionContext(
 				return
 			}
 			medComp := transferMedCompRmToMedComp(medCompRm)
-			removeMediaComp(appSession, compN)
+			removeMediaComp(appSession, compN, &deletedMediaRules)
+			updatedMedia[compN] = medComp
 			if zero.IsZero(medComp) {
 				// remove MediaComp(media Comp is null)
 				continue
@@ -1006,6 +1009,16 @@ func (p *Processor) HandleModAppSessionContext(
 		appSession.RelatedPccRuleIds = relatedPccRuleIds
 		appSession.PccRuleIdMapToCompId = reverseStringMap(relatedPccRuleIds)
 	}
+	// Keep the replacement so the next update can find and remove its rules too.
+	for compN, component := range updatedMedia {
+		if component == nil {
+			continue
+		}
+		if appSessCtx.AscReqData.MedComponents == nil {
+			appSessCtx.AscReqData.MedComponents = make(map[string]models.Pcf_PolAuth_MediaComponent)
+		}
+		appSessCtx.AscReqData.MedComponents[compN] = *component
+	}
 	// The app session owns the rules now: commit.
 	committed = true
 	appSessCtx.EvsNotif = &models.Pcf_PolAuth_EventsNotification{}
@@ -1048,6 +1061,18 @@ func (p *Processor) HandleModAppSessionContext(
 
 	// Send Notification to SMF
 	allocationDecision := requestRuleAllocationReports(smPolicy.PolicyDecision, appSession)
+	if len(deletedMediaRules.PccRules) != 0 {
+		// N7 omissions retain existing rules; explicit null entries remove them.
+		// Keep those tombstones out of the stored, current policy decision.
+		update := *allocationDecision
+		update.PccRules = withDeletedPolicyEntries(update.PccRules, deletedMediaRules.PccRules)
+		update.Conds = withDeletedPolicyEntries(update.Conds, deletedMediaRules.Conds)
+		update.ChgDecs = withDeletedPolicyEntries(update.ChgDecs, deletedMediaRules.ChgDecs)
+		update.TraffContDecs = withDeletedPolicyEntries(update.TraffContDecs, deletedMediaRules.TraffContDecs)
+		update.UmDecs = withDeletedPolicyEntries(update.UmDecs, deletedMediaRules.UmDecs)
+		allocationDecision = &update
+		updateSMpolicy = true
+	}
 	if updateSMpolicy || allocationDecision != smPolicy.PolicyDecision {
 		smPolicyID := fmt.Sprintf("%s-%d", smPolicy.PcfUe.Supi, smPolicy.PolicyContext.PduSessionId)
 		notification := models.Pcf_SMPolCtrl_SmPolicyNotification{
@@ -1892,7 +1917,9 @@ func updateQosInMedSubComp(qosData *models.Pcf_SMPolCtrl_QosData, comp *models.P
 	return updatedQosData, ulExist, dlExist
 }
 
-func removeMediaComp(appSession *pcf_context.AppSessionData, compN string) {
+func removeMediaComp(appSession *pcf_context.AppSessionData, compN string,
+	deleted *models.Pcf_SMPolCtrl_SmPolicyDecision,
+) {
 	idMaps := appSession.RelatedPccRuleIds
 	smPolicy := appSession.SmPolicyData
 	if idMaps != nil {
@@ -1907,7 +1934,7 @@ func removeMediaComp(appSession *pcf_context.AppSessionData, compN string) {
 			for fNum := range comp.MedSubComps {
 				key := fmt.Sprintf("%s-%s", compN, fNum)
 				pccRuleID := idMaps[key]
-				err := smPolicy.RemovePccRule(pccRuleID, nil)
+				err := smPolicy.RemovePccRule(pccRuleID, deleted)
 				if err != nil {
 					logger.PolicyAuthLog.Warn(err.Error())
 				}
@@ -1916,7 +1943,7 @@ func removeMediaComp(appSession *pcf_context.AppSessionData, compN string) {
 			}
 		} else {
 			pccRuleID := idMaps[compN]
-			err := smPolicy.RemovePccRule(pccRuleID, nil)
+			err := smPolicy.RemovePccRule(pccRuleID, deleted)
 			if err != nil {
 				logger.PolicyAuthLog.Warn(err.Error())
 			}
@@ -1925,6 +1952,23 @@ func removeMediaComp(appSession *pcf_context.AppSessionData, compN string) {
 		}
 		delete(appSession.AppSessionContext.AscReqData.MedComponents, compN)
 	}
+}
+
+// A current entry wins if a removed identifier was reused by the same update.
+func withDeletedPolicyEntries[T any](current, deleted map[string]*T) map[string]*T {
+	if len(deleted) == 0 {
+		return current
+	}
+	result := make(map[string]*T, len(current)+len(deleted))
+	for id, entry := range current {
+		result[id] = entry
+	}
+	for id := range deleted {
+		if _, exists := current[id]; !exists {
+			result[id] = nil
+		}
+	}
+	return result
 }
 
 // func removeMediaSubComp(appSession *pcf_context.AppSessionData, compN, fNum string) {
