@@ -9,6 +9,8 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/google/uuid"
+
 	"github.com/free5gc/openapi"
 	"github.com/free5gc/openapi/models"
 	"github.com/free5gc/openapi/oauth"
@@ -16,6 +18,7 @@ import (
 	"github.com/free5gc/pcf/pkg/factory"
 	"github.com/free5gc/util/idgenerator"
 	"github.com/free5gc/util/mongoapi"
+	"github.com/free5gc/util/serviceuri"
 )
 
 type PCFContext struct {
@@ -32,6 +35,7 @@ type PCFContext struct {
 	PcfSuppFeats    map[models.Nrf_NFMgmt_ServiceName]openapi.SupportedFeature
 	NrfUri          string
 	NrfCertPem      string
+	NrfNfInstanceID string
 	DefaultUdrURI   string
 	Locality        string
 	// UePool          map[string]*UeContext
@@ -70,6 +74,8 @@ type AppSessionData struct {
 	EventUri string
 	// related Session
 	SmPolicyData *UeSmPolicyData
+	// deletion in progress, see MarkDeleting
+	deletion appSessionDeletion
 }
 
 var pcfContext = PCFContext{}
@@ -135,7 +141,7 @@ func InitPcfContext(context *PCFContext) {
 	context.DefaultBdtRefId = configuration.DefaultBdtRefId
 	for _, service := range context.NfService {
 		var err error
-		context.PcfServiceUris[service.ServiceName] = service.ApiPrefix +
+		context.PcfServiceUris[service.ServiceName] = context.GetIPv4Uri() +
 			"/" + string(service.ServiceName) + "/" + (service.Versions)[0].ApiVersionInUri
 		context.PcfSuppFeats[service.ServiceName], err = openapi.NewSupportedFeature(service.SupportedFeatures)
 		if err != nil {
@@ -193,6 +199,7 @@ func (c *PCFContext) GetIPv4Uri() string {
 func (c *PCFContext) InitNFService(serviceList []factory.Service, version string) {
 	tmpVersion := strings.Split(version, ".")
 	versionUri := "v" + tmpVersion[0]
+	addr := serviceuri.NewAddressing(c.RegisterIPv4)
 	for index, service := range serviceList {
 		name := models.Nrf_NFMgmt_ServiceName(service.ServiceName)
 		c.NfService[name] = models.Nrf_NFMgmt_NFService{
@@ -204,16 +211,10 @@ func (c *PCFContext) InitNFService(serviceList []factory.Service, version string
 					ApiVersionInUri: versionUri,
 				},
 			},
-			Scheme:          c.UriScheme,
-			NfServiceStatus: models.Nrf_NFMgmt_NFServiceStatus_REGISTERED,
-			ApiPrefix:       c.GetIPv4Uri(),
-			IpEndPoints: []models.Nrf_NFMgmt_IpEndPoint{
-				{
-					Ipv4Address: c.RegisterIPv4,
-					Transport:   models.Nrf_NFMgmt_TransportProtocol_TCP,
-					Port:        int32(c.SBIPort),
-				},
-			},
+			Scheme:            c.UriScheme,
+			NfServiceStatus:   models.Nrf_NFMgmt_NFServiceStatus_REGISTERED,
+			Fqdn:              addr.FQDN,
+			IpEndPoints:       addr.IpEndPoints(int32(c.SBIPort)),
 			SupportedFeatures: service.SuppFeat,
 		}
 	}
@@ -221,6 +222,16 @@ func (c *PCFContext) InitNFService(serviceList []factory.Service, version string
 
 // Allocate PCF Ue with supi and add to pcf Context and returns allocated ue
 func (c *PCFContext) NewPCFUe(Supi string) (*UeContext, error) {
+	ue, err := NewUeContext(Supi)
+	if err != nil {
+		return nil, err
+	}
+	actual, _ := c.UePool.LoadOrStore(Supi, ue)
+	return actual.(*UeContext), nil
+}
+
+// NewUeContext initializes a UE without publishing it in the shared pool.
+func NewUeContext(Supi string) (*UeContext, error) {
 	if strings.HasPrefix(Supi, "imsi-") {
 		newUeContext := &UeContext{}
 		newUeContext.SmPolicyData = make(map[string]*UeSmPolicyData)
@@ -228,7 +239,6 @@ func (c *PCFContext) NewPCFUe(Supi string) (*UeContext, error) {
 		newUeContext.PolAssociationIDGenerator = 1
 		newUeContext.AppSessionIDGenerator = idgenerator.NewGenerator(1, math.MaxInt64)
 		newUeContext.Supi = Supi
-		c.UePool.Store(Supi, newUeContext)
 		return newUeContext, nil
 	} else {
 		return nil, fmt.Errorf(" add Ue context fail ")
@@ -348,7 +358,10 @@ func (c *PCFContext) SessionBinding(req *models.Pcf_PolAuth_AppSessionContextReq
 	if req.Gpsi != "" && selectedUE == nil {
 		c.UePool.Range(func(key, value interface{}) bool {
 			ue := value.(*UeContext)
-			if ue.Gpsi == req.Gpsi {
+			ue.AMPolicyMu.RLock()
+			gpsi := ue.Gpsi
+			ue.AMPolicyMu.RUnlock()
+			if gpsi == req.Gpsi {
 				selectedUE = ue
 				return false
 			} else {
@@ -360,10 +373,13 @@ func (c *PCFContext) SessionBinding(req *models.Pcf_PolAuth_AppSessionContextReq
 	if selectedUE != nil {
 		policy, err = ueSMPolicyFindByAppSessionContext(selectedUE, req)
 	} else {
+		// No UE was selected by SUPI or GPSI: find the PDU session by the UE
+		// address. Stop at the UE that has it; going on would overwrite the
+		// match with the next UE's "not found".
 		c.UePool.Range(func(key, value interface{}) bool {
 			ue := value.(*UeContext)
 			policy, err = ueSMPolicyFindByAppSessionContext(ue, req)
-			return true
+			return policy == nil
 		})
 	}
 	if policy == nil && err == nil {
@@ -449,8 +465,67 @@ func (c *PCFContext) GetTokenCtx(serviceName models.Nrf_NFMgmt_ServiceName, targ
 	if !c.OAuth2Required {
 		return context.TODO(), nil, nil
 	}
-	return oauth.GetTokenCtx(models.Nrf_NFMgmt_NFType_PCF, targetNF,
-		c.NfId, c.NrfUri, string(serviceName))
+	return oauth.GetTokenCtx(c.tokenRequest(serviceName, targetNF))
+}
+
+func (c *PCFContext) GetTokenCtxForNFInstance(serviceName models.Nrf_NFMgmt_ServiceName,
+	targetNF models.Nrf_NFMgmt_NFType, targetNFInstanceID string,
+) (context.Context, *models.ProblemDetails, error) {
+	if !c.OAuth2Required {
+		return context.TODO(), nil, nil
+	}
+	targetID, err := uuid.Parse(strings.TrimSpace(targetNFInstanceID))
+	if err != nil {
+		return nil, nil, fmt.Errorf("invalid target NF instance ID: %w", err)
+	}
+	if targetID.Version() != 4 {
+		return nil, nil, fmt.Errorf("invalid target NF instance ID: UUID must be version 4")
+	}
+	return oauth.GetTokenCtx(c.tokenRequestForNFInstance(serviceName, targetNF, targetNFInstanceID))
+}
+
+func (c *PCFContext) GetTokenCtxForNRF(serviceName models.Nrf_NFMgmt_ServiceName) (
+	context.Context, *models.ProblemDetails, error,
+) {
+	return c.GetTokenCtxForNFInstance(serviceName, models.Nrf_NFMgmt_NFType_NRF, c.NrfNfInstanceID)
+}
+
+func (c *PCFContext) tokenRequest(serviceName models.Nrf_NFMgmt_ServiceName,
+	targetNF models.Nrf_NFMgmt_NFType,
+) oauth.TokenRequest {
+	return oauth.TokenRequest{
+		ConsumerNFType: models.Nrf_NFMgmt_NFType_PCF, ConsumerNFInstanceID: c.NfId,
+		TargetNFType: targetNF, NRFURI: c.NrfUri, Scope: string(serviceName),
+	}
+}
+
+func (c *PCFContext) tokenRequestForNFInstance(serviceName models.Nrf_NFMgmt_ServiceName,
+	targetNF models.Nrf_NFMgmt_NFType, targetNFInstanceID string,
+) oauth.TokenRequest {
+	request := c.tokenRequest(serviceName, targetNF)
+	request.TargetNFInstanceID = targetNFInstanceID
+	return request
+}
+
+func (c *PCFContext) SetOAuth2Required(required bool) error {
+	if !required {
+		c.OAuth2Required = false
+		c.NrfNfInstanceID = ""
+		return nil
+	}
+	if strings.TrimSpace(c.NrfCertPem) == "" {
+		return fmt.Errorf("OAuth2 enabled but NRF certificate path is empty")
+	}
+	if strings.TrimSpace(c.NrfUri) == "" {
+		return fmt.Errorf("OAuth2 enabled but NRF URI is empty")
+	}
+	nrfNfInstanceID, err := oauth.NFInstanceIDFromCertificate(c.NrfCertPem)
+	if err != nil {
+		return fmt.Errorf("derive trusted NRF instance ID from certificate: %w", err)
+	}
+	c.NrfNfInstanceID = nrfNfInstanceID
+	c.OAuth2Required = true
+	return nil
 }
 
 func (c *PCFContext) AuthorizationCheck(token string, serviceName models.Nrf_NFMgmt_ServiceName) error {
@@ -459,6 +534,8 @@ func (c *PCFContext) AuthorizationCheck(token string, serviceName models.Nrf_NFM
 		return nil
 	}
 
-	logger.UtilLog.Debugf("PCFContext::AuthorizationCheck: token[%s] serviceName[%s]\n", token, serviceName)
-	return oauth.VerifyOAuth(token, string(serviceName), c.NrfCertPem)
+	logger.UtilLog.Debugf("PCFContext::AuthorizationCheck: tokenPresent[%t] serviceName[%s]", token != "", serviceName)
+	return oauth.VerifyOAuth(token, string(serviceName), oauth.AudiencePolicy{
+		NFInstanceID: c.NfId, NFType: models.Nrf_NFMgmt_NFType_PCF,
+	}, c.NrfNfInstanceID, c.NrfCertPem)
 }

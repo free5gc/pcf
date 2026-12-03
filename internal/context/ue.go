@@ -15,6 +15,8 @@ import (
 
 // key is supi
 type UeContext struct {
+	// AMPolicyMu protects AMPolicyData and its policies, association ID allocation, UdrUri, Gpsi, Pei, and GroupIds.
+	AMPolicyMu sync.RWMutex
 	// Ue Context
 	Supi                      string
 	Gpsi                      string
@@ -26,6 +28,9 @@ type UeContext struct {
 	// Udr Ref
 	UdrUri string
 	// SMPolicy
+	// SmPolicyMu protects the SmPolicyData map: storing, deleting and looking
+	// up SM policies. It does not protect the fields of the policies.
+	SmPolicyMu   sync.RWMutex
 	SmPolicyData map[string]*UeSmPolicyData // use smPolicyId(ue.Supi-pduSessionId) as key
 	// App Session Related
 	// AppSessionIDGenerator uint64
@@ -71,6 +76,9 @@ type UeAMPolicyData struct {
 
 type UeSmPolicyData struct {
 	InfluenceDataMu sync.Mutex
+	// ReportsMu serializes the handling of the reports of the SMF for the SM policy (PCC rule
+	// reports, access network information), which read and modify its PCC rules and AF sessions
+	ReportsMu sync.Mutex
 
 	// PduSessionId    int32
 	// DNN             string
@@ -107,6 +115,7 @@ type UeSmPolicyData struct {
 	BsfBindingId string
 }
 
+// Caller must hold AMPolicyMu while creating and initializing the policy.
 // NewUeAMPolicyData returns created UeAMPolicyData data and insert this data to Ue.AMPolicyData with assolId as key
 func (ue *UeContext) NewUeAMPolicyData(
 	assolId string,
@@ -170,8 +179,32 @@ func (ue *UeContext) NewUeSmPolicyData(
 	data.ChargingIdGenerator = 1
 
 	data.PcfUe = ue
-	ue.SmPolicyData[key] = &data
+	ue.StoreSmPolicy(key, &data)
 	return &data
+}
+
+// LoadSmPolicy returns the SM policy stored under smPolicyID, or nil.
+func (ue *UeContext) LoadSmPolicy(smPolicyID string) *UeSmPolicyData {
+	if ue == nil {
+		return nil
+	}
+	ue.SmPolicyMu.RLock()
+	defer ue.SmPolicyMu.RUnlock()
+	return ue.SmPolicyData[smPolicyID]
+}
+
+// StoreSmPolicy stores policy under smPolicyID.
+func (ue *UeContext) StoreSmPolicy(smPolicyID string, policy *UeSmPolicyData) {
+	ue.SmPolicyMu.Lock()
+	defer ue.SmPolicyMu.Unlock()
+	ue.SmPolicyData[smPolicyID] = policy
+}
+
+// DeleteSmPolicy deletes the SM policy stored under smPolicyID.
+func (ue *UeContext) DeleteSmPolicy(smPolicyID string) {
+	ue.SmPolicyMu.Lock()
+	defer ue.SmPolicyMu.Unlock()
+	delete(ue.SmPolicyData, smPolicyID)
 }
 
 // Remove Pcc rule which PccRuleId in the policy
@@ -376,6 +409,8 @@ func (policy *UeSmPolicyData) ArrangeExistEventSubscription() (changed bool) {
 			afEvent = models.Pcf_PolAuth_AfEvent_ACCESS_TYPE_CHANGE
 		case models.Pcf_SMPolCtrl_PolicyControlRequestTrigger_US_RE: // UMC
 			afEvent = models.Pcf_PolAuth_AfEvent_USAGE_REPORT
+		case models.Pcf_SMPolCtrl_PolicyControlRequestTrigger_AN_INFO: // NetLoc
+			afEvent = models.Pcf_PolAuth_AfEvent_ANI_REPORT
 		}
 		if afEvent != "" && !policy.CheckRelatedAfEvent(afEvent) {
 			changed = true
@@ -384,7 +419,11 @@ func (policy *UeSmPolicyData) ArrangeExistEventSubscription() (changed bool) {
 		}
 	}
 	policy.PolicyDecision.PolicyCtrlReqTriggers = triggers
-	return
+	// Withdraw a pending access network information request no AF session waits for anymore.
+	if !policy.CheckRelatedAfEvent(models.Pcf_PolAuth_AfEvent_ANI_REPORT) && policy.RemoveAccessNetworkInfoRequest() {
+		changed = true
+	}
+	return changed
 }
 
 // Increase remain GBR of this policy and returns original UL DL GBR for resume case
@@ -470,6 +509,8 @@ func (ue *UeContext) FindAMPolicy(anType models.AccessType, plmnId *models.PlmnI
 	if ue == nil || plmnId == nil {
 		return nil
 	}
+	ue.AMPolicyMu.RLock()
+	defer ue.AMPolicyMu.RUnlock()
 	for _, amPolicy := range ue.AMPolicyData {
 		if amPolicy == nil || amPolicy.ServingPlmn == nil {
 			logger.CtxLog.Warnln("AM Policy or ServingPlmn is nil")
@@ -496,6 +537,8 @@ func (ue *UeContext) AllocUeAppSessionId(context *PCFContext) string {
 
 // returns SM Policy by IPv4
 func (ue *UeContext) SMPolicyFindByIpv4(v4 string) *UeSmPolicyData {
+	ue.SmPolicyMu.RLock()
+	defer ue.SmPolicyMu.RUnlock()
 	for _, smPolicy := range ue.SmPolicyData {
 		if smPolicy.PolicyContext.Ipv4Address == v4 {
 			return smPolicy
@@ -506,6 +549,8 @@ func (ue *UeContext) SMPolicyFindByIpv4(v4 string) *UeSmPolicyData {
 
 // returns SM Policy by IPv6
 func (ue *UeContext) SMPolicyFindByIpv6(v6 string) *UeSmPolicyData {
+	ue.SmPolicyMu.RLock()
+	defer ue.SmPolicyMu.RUnlock()
 	for _, smPolicy := range ue.SmPolicyData {
 		if smPolicy.PolicyContext.Ipv6AddressPrefix == v6 {
 			return smPolicy
@@ -518,6 +563,8 @@ func (ue *UeContext) SMPolicyFindByIpv6(v6 string) *UeSmPolicyData {
 func (ue *UeContext) SMPolicyFindByIdentifiersIpv4(
 	v4 string, sNssai *models.Snssai, dnn string, ipDomain string,
 ) *UeSmPolicyData {
+	ue.SmPolicyMu.RLock()
+	defer ue.SmPolicyMu.RUnlock()
 	for _, smPolicy := range ue.SmPolicyData {
 		policyContext := smPolicy.PolicyContext
 		if policyContext.Ipv4Address == v4 {
@@ -538,6 +585,8 @@ func (ue *UeContext) SMPolicyFindByIdentifiersIpv4(
 
 // returns SM Policy by IPv6
 func (ue *UeContext) SMPolicyFindByIdentifiersIpv6(v6 string, sNssai *models.Snssai, dnn string) *UeSmPolicyData {
+	ue.SmPolicyMu.RLock()
+	defer ue.SmPolicyMu.RUnlock()
 	for _, smPolicy := range ue.SmPolicyData {
 		policyContext := smPolicy.PolicyContext
 		if policyContext.Ipv6AddressPrefix == v6 {

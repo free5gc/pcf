@@ -3,17 +3,22 @@ package consumer
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"fmt"
+	"net"
 	"net/http"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/free5gc/openapi/models"
 	"github.com/free5gc/openapi/nrf/NFDisc"
 	pcf_context "github.com/free5gc/pcf/internal/context"
 	"github.com/free5gc/pcf/internal/logger"
+	pcf_util "github.com/free5gc/pcf/internal/util"
 	"github.com/free5gc/pcf/pkg/factory"
+	"github.com/free5gc/util/serviceuri"
 )
 
 type nbsfService struct {
@@ -27,7 +32,17 @@ func (s *nbsfService) getHTTPClient() *http.Client {
 	s.httpClientMu.RLock()
 	defer s.httpClientMu.RUnlock()
 	if s.httpClient == nil {
-		s.httpClient = &http.Client{}
+		s.httpClient = &http.Client{Transport: &http.Transport{
+			Proxy:                 http.ProxyFromEnvironment,
+			DialContext:           (&net.Dialer{Timeout: 30 * time.Second, KeepAlive: 30 * time.Second}).DialContext,
+			ForceAttemptHTTP2:     true,
+			MaxIdleConns:          100,
+			IdleConnTimeout:       90 * time.Second,
+			TLSHandshakeTimeout:   10 * time.Second,
+			ExpectContinueTimeout: time.Second,
+			// #nosec G402 -- Verification is controlled by the NF configuration.
+			TLSClientConfig: &tls.Config{InsecureSkipVerify: !s.consumer.Config().GetTLSVerify()},
+		}}
 	}
 	return s.httpClient
 }
@@ -69,16 +84,20 @@ func (s *nbsfService) BSFSelection() (string, error) {
 		return "", fmt.Errorf("no BSF instances found")
 	}
 
-	// Select first BSF instance and find management service URI
-	bsfProfile := result.NfInstances[0]
-	for _, service := range bsfProfile.NfServices {
-		if service.ServiceName == models.Nrf_NFMgmt_ServiceName_NBSF_MANAGEMENT &&
-			service.NfServiceStatus == models.Nrf_NFMgmt_NFServiceStatus_REGISTERED {
-			return service.ApiPrefix, nil
-		}
+	if uri := pcf_util.SearchNFServiceUri(result.NfInstances, models.Nrf_NFMgmt_ServiceName_NBSF_MANAGEMENT); uri != "" {
+		return uri, nil
 	}
-
 	return "", fmt.Errorf("BSF management service not found")
+}
+
+// pcfBindingIdentity returns pcfFqdn and pcfIpEndPoints of the PcfBinding
+// (TS 29.521): an FQDN, never a URL, and/or IP endpoints.
+func pcfBindingIdentity(ctx *pcf_context.PCFContext) (string, []models.Nrf_NFMgmt_IpEndPoint) {
+	if s, ok := ctx.NfService[models.Nrf_NFMgmt_ServiceName_NPCF_POLICYAUTHORIZATION]; ok {
+		return s.Fqdn, s.IpEndPoints
+	}
+	addr := serviceuri.NewAddressing(ctx.RegisterIPv4)
+	return addr.FQDN, addr.IpEndPoints(int32(ctx.SBIPort))
 }
 
 // RegisterPCFBinding registers PCF binding for a PDU session context
@@ -104,22 +123,7 @@ func (s *nbsfService) RegisterPCFBinding(smPolicyData *pcf_context.UeSmPolicyDat
 
 	// Get PCF service information
 	pcfContext := s.consumer.Context()
-	var pcfFqdn string
-	var pcfIpEndPoints []models.Nrf_NFMgmt_IpEndPoint
-
-	if policyAuthService, exists := pcfContext.NfService[models.Nrf_NFMgmt_ServiceName_NPCF_POLICYAUTHORIZATION]; exists {
-		pcfFqdn = policyAuthService.ApiPrefix
-		pcfIpEndPoints = policyAuthService.IpEndPoints
-	} else {
-		// Fallback to basic PCF info
-		pcfFqdn = fmt.Sprintf("%s://%s:%d", pcfContext.UriScheme, pcfContext.RegisterIPv4, pcfContext.SBIPort)
-		pcfIpEndPoints = []models.Nrf_NFMgmt_IpEndPoint{
-			{
-				Ipv4Address: pcfContext.RegisterIPv4,
-				Port:        int32(pcfContext.SBIPort),
-			},
-		}
-	}
+	pcfFqdn, pcfIpEndPoints := pcfBindingIdentity(pcfContext)
 
 	// Create binding request
 	binding := models.Bsf_Mgmt_PcfBinding{
@@ -227,9 +231,12 @@ func (s *nbsfService) UpdatePCFBinding(bindingId string, smPolicyData *pcf_conte
 
 	// Add PCF info updates
 	pcfContext := s.consumer.Context()
-	if policyAuthService, exists := pcfContext.NfService[models.Nrf_NFMgmt_ServiceName_NPCF_POLICYAUTHORIZATION]; exists {
-		updates["pcfFqdn"] = policyAuthService.ApiPrefix
-		updates["pcfIpEndPoints"] = policyAuthService.IpEndPoints
+	pcfFqdn, pcfIpEndPoints := pcfBindingIdentity(pcfContext)
+	if pcfFqdn != "" {
+		updates["pcfFqdn"] = pcfFqdn
+	}
+	if len(pcfIpEndPoints) > 0 {
+		updates["pcfIpEndPoints"] = pcfIpEndPoints
 	}
 
 	// Marshal updates

@@ -17,6 +17,7 @@ import (
 	"github.com/free5gc/pcf/internal/util"
 	sbi_metrics "github.com/free5gc/util/metrics/sbi"
 	"github.com/free5gc/util/nfheartbeat"
+	"github.com/free5gc/util/serviceuri"
 )
 
 const registerRetryInterval = 2 * time.Second
@@ -101,7 +102,7 @@ func (s *nnrfService) SendSearchNFInstances(
 		return nil, errors.Errorf("SendSearchNFInstances: nrf not found")
 	}
 
-	ctx, _, err := s.consumer.Context().GetTokenCtx(models.Nrf_NFMgmt_ServiceName_NNRF_DISC, models.Nrf_NFMgmt_NFType_NRF)
+	ctx, _, err := s.consumer.Context().GetTokenCtxForNRF(models.Nrf_NFMgmt_ServiceName_NNRF_DISC)
 	if err != nil {
 		return nil, err
 	}
@@ -134,12 +135,7 @@ func (s *nnrfService) SendNFInstancesUDR(nrfUri, id string) string {
 		logger.ConsumerLog.Error(err.Error())
 		return ""
 	}
-	for _, profile := range result.NfInstances {
-		if uri := util.SearchNFServiceUri(profile, models.Nrf_NFMgmt_ServiceName_NUDR_DR, models.Nrf_NFMgmt_NFServiceStatus_REGISTERED); uri != "" { //nolint:lll
-			return uri
-		}
-	}
-	return ""
+	return util.SearchNFServiceUri(result.NfInstances, models.Nrf_NFMgmt_ServiceName_NUDR_DR)
 }
 
 func (s *nnrfService) SendNFInstancesBSF(nrfUri string) string {
@@ -152,13 +148,7 @@ func (s *nnrfService) SendNFInstancesBSF(nrfUri string) string {
 		logger.ConsumerLog.Error(err.Error())
 		return ""
 	}
-	for _, profile := range result.NfInstances {
-		if uri := util.SearchNFServiceUri(profile, models.Nrf_NFMgmt_ServiceName_NBSF_MANAGEMENT,
-			models.Nrf_NFMgmt_NFServiceStatus_REGISTERED); uri != "" {
-			return uri
-		}
-	}
-	return ""
+	return util.SearchNFServiceUri(result.NfInstances, models.Nrf_NFMgmt_ServiceName_NBSF_MANAGEMENT)
 }
 
 func (
@@ -176,10 +166,7 @@ func (
 		logger.ConsumerLog.Error(err.Error())
 		return ""
 	}
-	for _, profile := range result.NfInstances {
-		return util.SearchNFServiceUri(profile, serviceName, models.Nrf_NFMgmt_NFServiceStatus_REGISTERED)
-	}
-	return ""
+	return util.SearchNFServiceUri(result.NfInstances, serviceName)
 }
 
 // management
@@ -189,9 +176,17 @@ func (s *nnrfService) BuildNFInstance(
 	profile.NfInstanceId = context.NfId
 	profile.NfType = models.Nrf_NFMgmt_NFType_PCF
 	profile.NfStatus = models.Nrf_NFMgmt_NFStatus_REGISTERED
-	profile.Ipv4Addresses = append(profile.Ipv4Addresses, context.RegisterIPv4)
+	addr := serviceuri.NewAddressing(context.RegisterIPv4)
+	profile.Fqdn = addr.FQDN
+	profile.Ipv4Addresses = addr.IPv4Addresses
+	profile.Ipv6Addresses = addr.IPv6Addresses
 	services := []models.Nrf_NFMgmt_NFService{}
 	for _, nfService := range context.NfService {
+		allowedNfTypes, known := pcf_context.AllowedNfTypesForService(nfService.ServiceName)
+		if !known {
+			return profile, fmt.Errorf("no AllowedNfTypes policy for service %q", nfService.ServiceName)
+		}
+		nfService.AllowedNfTypes = allowedNfTypes
 		services = append(services, nfService)
 	}
 	if len(services) > 0 {
@@ -244,8 +239,7 @@ func (s *nnrfService) SendRegisterNFInstance(ctx context.Context, applyOAuth2 bo
 			if res.Nrf_NFMgmt_NFProfile != nil {
 				nf = *res.Nrf_NFMgmt_NFProfile
 			}
-			s.processRegisterResponse(pcfContext, nf, applyOAuth2)
-			return nil
+			return s.processRegisterResponse(pcfContext, nf, applyOAuth2)
 		}
 		logger.ConsumerLog.Errorf("PCF register to NRF Error[%v]", err)
 		select {
@@ -262,7 +256,7 @@ func (s *nnrfService) processRegisterResponse(
 	pcfContext *pcf_context.PCFContext,
 	nf models.Nrf_NFMgmt_NFProfile,
 	applyOAuth2 bool,
-) {
+) error {
 	s.heartbeatTimer = nf.HeartBeatTimer
 
 	oauth2 := false
@@ -273,13 +267,11 @@ func (s *nnrfService) processRegisterResponse(
 		}
 	}
 	if applyOAuth2 {
-		pcfContext.OAuth2Required = oauth2
-		if oauth2 && pcfContext.NrfCertPem == "" {
-			logger.CfgLog.Error("OAuth2 enable but no nrfCertPem provided in config.")
-		}
+		return pcfContext.SetOAuth2Required(oauth2)
 	} else if oauth2 != pcfContext.OAuth2Required {
 		logger.ConsumerLog.Warnf("NRF OAuth2 setting changed to %v, restart PCF to apply it", oauth2)
 	}
+	return nil
 }
 
 // SendUpdateNFInstance sends an NFUpdate PATCH to the NRF, honoring ctx. The
@@ -289,10 +281,7 @@ func (s *nnrfService) SendUpdateNFInstance(ctx context.Context, patchItems []mod
 	nf models.Nrf_NFMgmt_NFProfile, problemDetails *models.ProblemDetails, err error,
 ) {
 	pcfContext := s.consumer.Context()
-	tokCtx, pd, err := pcfContext.GetTokenCtx(
-		models.Nrf_NFMgmt_ServiceName_NNRF_NFM,
-		models.Nrf_NFMgmt_NFType_NRF,
-	)
+	tokCtx, pd, err := pcfContext.GetTokenCtxForNRF(models.Nrf_NFMgmt_ServiceName_NNRF_NFM)
 	if err != nil {
 		return nf, pd, err
 	}
@@ -335,7 +324,7 @@ func (s *nnrfService) SendDeregisterNFInstance() (*models.ProblemDetails, error)
 	logger.ConsumerLog.Infof("Send Deregister NFInstance")
 
 	pcfContext := s.consumer.Context()
-	ctx, pd, err := pcfContext.GetTokenCtx(models.Nrf_NFMgmt_ServiceName_NNRF_NFM, models.Nrf_NFMgmt_NFType_NRF)
+	ctx, pd, err := pcfContext.GetTokenCtxForNRF(models.Nrf_NFMgmt_ServiceName_NNRF_NFM)
 	if err != nil {
 		return pd, err
 	}
