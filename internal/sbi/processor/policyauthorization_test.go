@@ -191,9 +191,14 @@ func TestN5FlowDescriptionsUseDownlinkOrientationOnN7(t *testing.T) {
 			require.Equal(t, tc.direction, direction)
 		})
 	}
-	for _, invalid := range []string{"", "permit inward ip from any to assigned", "permit in 17 from"} {
+	for _, invalid := range []string{
+		"", "permit inward ip from any to assigned", "permit in 17 from",
+		"deny in 17 from 10.60.0.1 40000 to 192.0.2.1 5201",
+		"deny out 17 from 192.0.2.1 5201 to 10.60.0.1 40000",
+		"deny inout ip from any to assigned",
+	} {
 		_, _, err := flowDescFromN5toN7(invalid)
-		require.Error(t, err)
+		require.Error(t, err, invalid)
 	}
 }
 

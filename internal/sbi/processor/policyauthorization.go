@@ -1629,7 +1629,7 @@ func getFlowInfos(subComp *models.Pcf_PolAuth_MediaSubComponent) ([]models.Pcf_S
 
 func flowDescFromN5toN7(n5Flow string) (string, models.Pcf_SMPolCtrl_FlowDirection, error) {
 	fields := strings.Fields(n5Flow)
-	if len(fields) < 2 {
+	if len(fields) < 2 || fields[0] != "permit" {
 		return "", "", fmt.Errorf("invalid flow description %q", n5Flow)
 	}
 	var direction models.Pcf_SMPolCtrl_FlowDirection
