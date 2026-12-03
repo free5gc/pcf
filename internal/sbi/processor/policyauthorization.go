@@ -17,6 +17,7 @@ import (
 	pcf_context "github.com/free5gc/pcf/internal/context"
 	"github.com/free5gc/pcf/internal/logger"
 	"github.com/free5gc/pcf/internal/util"
+	"github.com/free5gc/util/flowdesc"
 	"github.com/free5gc/util/metrics/sbi"
 )
 
@@ -1601,20 +1602,36 @@ func getFlowInfos(subComp *models.Pcf_PolAuth_MediaSubComponent) ([]models.Pcf_S
 	return flows, nil
 }
 
-func flowDescFromN5toN7(n5Flow string) (n7Flow string, direction models.Pcf_SMPolCtrl_FlowDirection, err error) {
-	if strings.HasPrefix(n5Flow, "permit out") {
-		n7Flow = n5Flow
-		direction = models.Pcf_SMPolCtrl_FlowDirection_DOWNLINK
-	} else if strings.HasPrefix(n5Flow, "permit in") {
-		n7Flow = strings.ReplaceAll(n5Flow, "permit in", "permit out")
-		direction = models.Pcf_SMPolCtrl_FlowDirection_UPLINK
-	} else if strings.HasPrefix(n5Flow, "permit inout") {
-		n7Flow = strings.ReplaceAll(n5Flow, "permit inout", "permit out")
-		direction = models.Pcf_SMPolCtrl_FlowDirection_BIDIRECTIONAL
-	} else {
-		err = fmt.Errorf("invaild flow Description[%s]", n5Flow)
+func flowDescFromN5toN7(n5Flow string) (string, models.Pcf_SMPolCtrl_FlowDirection, error) {
+	fields := strings.Fields(n5Flow)
+	if len(fields) < 2 {
+		return "", "", fmt.Errorf("invalid flow description %q", n5Flow)
 	}
-	return
+	var direction models.Pcf_SMPolCtrl_FlowDirection
+	switch fields[1] {
+	case "out":
+		direction = models.Pcf_SMPolCtrl_FlowDirection_DOWNLINK
+	case "in":
+		direction = models.Pcf_SMPolCtrl_FlowDirection_UPLINK
+	case "inout":
+		direction = models.Pcf_SMPolCtrl_FlowDirection_BIDIRECTIONAL
+	default:
+		return "", "", fmt.Errorf("invalid flow description %q", n5Flow)
+	}
+	fields[1] = "out"
+	rule, err := flowdesc.Decode(strings.Join(fields, " "))
+	if err != nil {
+		return "", "", err
+	}
+	// N7 flow descriptions use downlink orientation even for uplink-only
+	// filters. The UPF reverses addresses and ports for an ACCESS PDR
+	// (TS 29.244 clause 5.2.1A.2A).
+	if direction == models.Pcf_SMPolCtrl_FlowDirection_UPLINK {
+		rule.Src, rule.Dst = rule.Dst, rule.Src
+		rule.SrcPorts, rule.DstPorts = rule.DstPorts, rule.SrcPorts
+	}
+	n7Flow, err := flowdesc.Encode(rule)
+	return n7Flow, direction, err
 }
 
 func updateQosInMedComp(qosData models.Pcf_SMPolCtrl_QosData, comp *models.Pcf_PolAuth_MediaComponent) (models.Pcf_SMPolCtrl_QosData, //nolint:lll
