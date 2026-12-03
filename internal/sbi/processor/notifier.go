@@ -1,20 +1,20 @@
 package processor
 
 import (
+	"context"
 	"fmt"
 	"net/http"
 	"strings"
 
 	"github.com/gin-gonic/gin"
 	"github.com/mohae/deepcopy"
-	"go.mongodb.org/mongo-driver/bson"
 
 	"github.com/free5gc/openapi/models"
 	pcf_context "github.com/free5gc/pcf/internal/context"
+	"github.com/free5gc/pcf/internal/db"
 	"github.com/free5gc/pcf/internal/logger"
 	"github.com/free5gc/pcf/internal/util"
 	"github.com/free5gc/util/metrics/sbi"
-	"github.com/free5gc/util/mongoapi"
 )
 
 func (p *Processor) HandleAmfStatusChangeNotify(
@@ -119,13 +119,8 @@ func (p *Processor) HandleInfluenceDataUpdateNotify(
 				return
 			}
 			if needsDefault {
-				filterCharging := bson.M{
-					"ueId":   ue.Supi,
-					"snssai": util.SnssaiModelsToHex(*trafficInfluData.Snssai),
-					"dnn":    "",
-					"filter": "",
-				}
-				chargingInterface, online, err := loadChargingTemplate(filterCharging, 2)
+				filterCharging := db.ChargingDataKey{UeID: ue.Supi, Snssai: *trafficInfluData.Snssai, Dnn: "", Filter: ""}
+				chargingInterface, online, err := p.loadChargingTemplate(c.Request.Context(), filterCharging)
 				if err != nil {
 					sendChargingDataError(c, err)
 					return
@@ -167,10 +162,10 @@ func (p *Processor) HandleInfluenceDataUpdateNotify(
 	decision := util.TrafficInfluencePolicyChanges(storedPolicy.PolicyDecision, smPolicy.PolicyDecision)
 	// Write every session charging copy before publishing any rating group: a
 	// rating group without its copy would make CHF fail every charging request.
-	var written []bson.M
+	var written []db.ChargingCopy
 	for _, item := range reservations {
 		logger.SmPolicyLog.Tracef("put ratingGroup[%d] for [%s] to MongoDB", item.id, ue.Supi)
-		copyFilter, err := insertSessionChargingData(ue.Supi, item.charging, int32(item.id), 2)
+		copyFilter, err := p.store.InsertChargingCopy(c.Request.Context(), ue.Supi, int32(item.id), item.charging)
 		written = append(written, copyFilter)
 		if err != nil {
 			logger.SmPolicyLog.Errorf("Fail to put charging data to mongoDB err: %+v", err)
@@ -212,11 +207,11 @@ type influenceReservation struct {
 // a failed influence notification batch. Rating groups whose copy may still
 // exist (failed or unacknowledged delete) are dropped from reservations so the
 // deferred cleanup does not free them for reuse.
-func (p *Processor) rollbackInfluenceChargingData(written []bson.M, reservations *[]influenceReservation) {
+func (p *Processor) rollbackInfluenceChargingData(written []db.ChargingCopy, reservations *[]influenceReservation) {
 	unsafe := make(map[int64]struct{})
 	for i, filter := range written {
-		group := int64(filter["ratingGroup"].(int32))
-		if err := mongoapi.RestfulAPIDeleteOne(chargingDataColl, filter); err != nil {
+		group := int64(filter.RatingGroup)
+		if err := p.store.DeleteChargingCopy(context.Background(), filter); err != nil {
 			logger.SmPolicyLog.Errorf("Failed to clean up charging data after influence notify failure: %v", err)
 			unsafe[group] = struct{}{}
 		}

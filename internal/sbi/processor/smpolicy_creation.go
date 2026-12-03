@@ -1,20 +1,18 @@
 package processor
 
 import (
-	"fmt"
-
-	"go.mongodb.org/mongo-driver/bson"
-	"go.mongodb.org/mongo-driver/bson/primitive"
+	"context"
 
 	pcf_context "github.com/free5gc/pcf/internal/context"
+	"github.com/free5gc/pcf/internal/db"
 	"github.com/free5gc/pcf/internal/logger"
 	"github.com/free5gc/util/idgenerator"
-	"github.com/free5gc/util/mongoapi"
 )
 
 // smPolicyCreation owns only resources acquired by one create request. In
 // particular, a failed replacement must not free another session's rating groups.
 type smPolicyCreation struct {
+	store               db.PcfDbOperation
 	ue                  *pcf_context.UeContext
 	policyID            string
 	previousPolicy      *pcf_context.UeSmPolicyData
@@ -22,17 +20,17 @@ type smPolicyCreation struct {
 	hadGroups           bool
 	generator           *idgenerator.IDGenerator
 	allocated           []int64
-	chargingCopies      []bson.M
+	chargingCopies      []db.ChargingCopy
 	retainedRatingGroup int64
 	committed           bool
 }
 
-func newSmPolicyCreation(ue *pcf_context.UeContext, policyID string,
+func newSmPolicyCreation(store db.PcfDbOperation, ue *pcf_context.UeContext, policyID string,
 	generator *idgenerator.IDGenerator,
 ) *smPolicyCreation {
 	groups, exists := ue.RatingGroupData[policyID]
 	return &smPolicyCreation{
-		ue: ue, policyID: policyID, previousPolicy: ue.LoadSmPolicy(policyID),
+		store: store, ue: ue, policyID: policyID, previousPolicy: ue.LoadSmPolicy(policyID),
 		previousGroups: append([]int32(nil), groups...), hadGroups: exists, generator: generator,
 	}
 }
@@ -45,8 +43,8 @@ func (creation *smPolicyCreation) allocateRatingGroup() (int64, error) {
 	return id, err
 }
 
-func (creation *smPolicyCreation) putChargingData(data map[string]interface{}, ratingGroup int32, strength int) error {
-	copyFilter, err := insertSessionChargingData(creation.ue.Supi, data, ratingGroup, strength)
+func (creation *smPolicyCreation) putChargingData(data map[string]interface{}, ratingGroup int32) error {
+	copyFilter, err := creation.store.InsertChargingCopy(context.Background(), creation.ue.Supi, ratingGroup, data)
 	// Record ownership even on failure so rollback can target the same document
 	// when the server does not acknowledge the write.
 	creation.chargingCopies = append(creation.chargingCopies, copyFilter)
@@ -58,29 +56,6 @@ func (creation *smPolicyCreation) putChargingData(data map[string]interface{}, r
 	return err
 }
 
-// insertSessionChargingData stores a per-session copy of a charging template
-// under a new _id. The returned filter identifies exactly that copy and is valid
-// even when an error is returned, so callers can roll it back.
-func insertSessionChargingData(
-	supi string, data map[string]interface{}, ratingGroup int32, strength int,
-) (bson.M, error) {
-	id := primitive.NewObjectID()
-	data["_id"] = id
-	data["ueId"] = supi
-	data["ratingGroup"] = ratingGroup
-	filter := bson.M{"ueId": supi, "ratingGroup": ratingGroup}
-	copyFilter := bson.M{"_id": id, "ueId": supi, "ratingGroup": ratingGroup}
-
-	existed, err := mongoapi.RestfulAPIPutOneNotUpdate(chargingDataColl, filter, data, strength)
-	if err != nil {
-		return copyFilter, err
-	}
-	if existed {
-		return copyFilter, fmt.Errorf("charging data already exists for rating group %d", ratingGroup)
-	}
-	return copyFilter, nil
-}
-
 func (creation *smPolicyCreation) rollback() {
 	if creation.committed {
 		return
@@ -89,11 +64,9 @@ func (creation *smPolicyCreation) rollback() {
 	// rating group while that copy may still exist in the database.
 	unsafeToReuse := make(map[int64]struct{})
 	for _, filter := range creation.chargingCopies {
-		if err := mongoapi.RestfulAPIDeleteOne(chargingDataColl, filter); err != nil {
+		if err := creation.store.DeleteChargingCopy(context.Background(), filter); err != nil {
 			logger.SmPolicyLog.Errorf("Failed to clean up charging data after SM policy create failure: %v", err)
-			if group, ok := filter["ratingGroup"].(int32); ok {
-				unsafeToReuse[int64(group)] = struct{}{}
-			}
+			unsafeToReuse[int64(filter.RatingGroup)] = struct{}{}
 		}
 	}
 	for _, id := range creation.allocated {
@@ -142,10 +115,8 @@ func (creation *smPolicyCreation) commit() {
 			// a pre-existing allocator/map inconsistency caused reuse.
 			continue
 		}
-		if err := mongoapi.RestfulAPIDeleteMany(chargingDataColl, bson.M{
-			"ueId":        creation.ue.Supi,
-			"ratingGroup": oldGroup,
-		}); err != nil {
+		err := creation.store.DeleteChargingDataByRatingGroup(context.Background(), creation.ue.Supi, oldGroup)
+		if err != nil {
 			// Retain the allocator reservation if a stale charging copy
 			// could not be removed; reusing this ID would be unsafe.
 			logger.SmPolicyLog.Errorf("Failed to clean up replaced SM policy rating group %d: %v", oldGroup, err)
