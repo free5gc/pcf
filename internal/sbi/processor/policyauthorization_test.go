@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/gin-gonic/gin"
+	"github.com/stretchr/testify/require"
 
 	"github.com/free5gc/openapi/models"
 	pcf_context "github.com/free5gc/pcf/internal/context"
@@ -100,5 +101,95 @@ func TestHandleModAppSessionContextNullMediaComponent(t *testing.T) {
 	}
 	if _, ok := appSession.RelatedPccRuleIds["1"]; ok {
 		t.Error("expected the related PCC rule id of media component \"1\" to be removed")
+	}
+}
+
+func TestRequestRuleAllocationReports(t *testing.T) {
+	event := models.Pcf_PolAuth_AfEvent_SUCCESSFUL_RESOURCES_ALLOCATION
+	decision := &models.Pcf_SMPolCtrl_SmPolicyDecision{
+		PccRules: map[string]*models.Pcf_SMPolCtrl_PccRule{
+			"other": {}, "two": {}, "one": {}, "deleted": nil,
+		},
+	}
+	session := &pcf_context.AppSessionData{
+		PccRuleIdMapToCompId: map[string]string{"two": "1-2", "one": "1-1", "deleted": "1-3"},
+	}
+	require.Same(t, decision, requestRuleAllocationReports(decision, session))
+	session.Events = map[models.Pcf_PolAuth_AfEvent]models.Pcf_PolAuth_AfNotifMethod{event: ""}
+	update := requestRuleAllocationReports(decision, session)
+	require.Empty(t, decision.LastReqRuleData)
+	require.Equal(t, []models.Pcf_SMPolCtrl_RequestedRuleData{{
+		RefPccRuleIds: []string{"one", "two"},
+		ReqData:       []models.Pcf_SMPolCtrl_RequestedRuleDataType{models.Pcf_SMPolCtrl_RequestedRuleDataType_SUCC_RES_ALLO},
+	}}, update.LastReqRuleData)
+}
+
+func TestRequestRuleAllocationReportsPreservesAccessNetworkInfo(t *testing.T) {
+	ani := models.Pcf_SMPolCtrl_RequestedRuleData{
+		RefPccRuleIds: []string{"location-rule"},
+		ReqData: []models.Pcf_SMPolCtrl_RequestedRuleDataType{
+			models.Pcf_SMPolCtrl_RequestedRuleDataType_USER_LOC_INFO,
+		},
+	}
+	decision := &models.Pcf_SMPolCtrl_SmPolicyDecision{
+		PccRules:        map[string]*models.Pcf_SMPolCtrl_PccRule{"qos-rule": {}},
+		LastReqRuleData: []models.Pcf_SMPolCtrl_RequestedRuleData{ani},
+	}
+	session := &pcf_context.AppSessionData{
+		PccRuleIdMapToCompId: map[string]string{"qos-rule": "1-7"},
+		Events: map[models.Pcf_PolAuth_AfEvent]models.Pcf_PolAuth_AfNotifMethod{
+			models.Pcf_PolAuth_AfEvent_SUCCESSFUL_RESOURCES_ALLOCATION: "",
+		},
+	}
+	update := requestRuleAllocationReports(decision, session)
+	require.Equal(t, []models.Pcf_SMPolCtrl_RequestedRuleData{
+		ani,
+		{
+			RefPccRuleIds: []string{"qos-rule"},
+			ReqData: []models.Pcf_SMPolCtrl_RequestedRuleDataType{
+				models.Pcf_SMPolCtrl_RequestedRuleDataType_SUCC_RES_ALLO,
+			},
+		},
+	}, update.LastReqRuleData)
+	decision.LastReqRuleData[0].RefPccRuleIds[0] = "other"
+	decision.LastReqRuleData[0].ReqData[0] = models.Pcf_SMPolCtrl_RequestedRuleDataType_MS_TIME_ZONE
+	require.Equal(t, []string{"location-rule"}, update.LastReqRuleData[0].RefPccRuleIds)
+	require.Equal(t, []models.Pcf_SMPolCtrl_RequestedRuleDataType{
+		models.Pcf_SMPolCtrl_RequestedRuleDataType_USER_LOC_INFO,
+	}, update.LastReqRuleData[0].ReqData)
+}
+
+func TestN5FlowDescriptionsUseDownlinkOrientationOnN7(t *testing.T) {
+	for _, tc := range []struct {
+		name, input, want string
+		direction         models.Pcf_SMPolCtrl_FlowDirection
+	}{
+		{
+			"downlink", "permit out 17 from 192.0.2.1 5201 to 10.60.0.1 40000",
+			"permit out 17 from 192.0.2.1 5201 to 10.60.0.1 40000", models.Pcf_SMPolCtrl_FlowDirection_DOWNLINK,
+		},
+		{
+			"uplink", "permit in 17 from 10.60.0.1 40000 to 192.0.2.1 5201",
+			"permit out 17 from 192.0.2.1 5201 to 10.60.0.1 40000", models.Pcf_SMPolCtrl_FlowDirection_UPLINK,
+		},
+		{
+			"uplink wildcard", "permit in ip from assigned to any",
+			"permit out ip from any to assigned", models.Pcf_SMPolCtrl_FlowDirection_UPLINK,
+		},
+		{
+			"bidirectional", "permit inout 17 from 192.0.2.1 5201 to 10.60.0.1",
+			"permit out 17 from 192.0.2.1 5201 to 10.60.0.1", models.Pcf_SMPolCtrl_FlowDirection_BIDIRECTIONAL,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			actual, direction, err := flowDescFromN5toN7(tc.input)
+			require.NoError(t, err)
+			require.Equal(t, tc.want, actual)
+			require.Equal(t, tc.direction, direction)
+		})
+	}
+	for _, invalid := range []string{"", "permit inward ip from any to assigned", "permit in 17 from"} {
+		_, _, err := flowDescFromN5toN7(invalid)
+		require.Error(t, err)
 	}
 }
