@@ -979,12 +979,9 @@ func (p *Processor) HandleModAppSessionContext(
 		if appSessionContextUpdateData.EvSubsc.ReqAnis != nil {
 			appSessCtx.AscReqData.EvSubsc.ReqAnis = appSessionContextUpdateData.EvSubsc.ReqAnis
 		}
-	} else {
-		// remove eventSubs
-		appSession.Events = nil
-		appSession.EventUri = ""
-		appSessCtx.AscReqData.EvSubsc = nil
 	}
+	// An omitted evSubsc does not modify the existing subscription (JSON Merge Patch).
+	// Keep Events and EventUri too: they drive N7 allocation requests and AF delivery.
 
 	// Modification provisioning of sponsored connectivity information
 	if appSessionContextUpdateData.AspId != "" && appSessionContextUpdateData.SponId != "" {

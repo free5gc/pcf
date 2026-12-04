@@ -204,6 +204,8 @@ func TestN5FlowDescriptionsUseDownlinkOrientationOnN7(t *testing.T) {
 
 // Follow media replacement all the way to the N7 notification, then delete the AF session.
 func TestMediaReplacementReportsRemovedRules(t *testing.T) {
+	resendSubscription := true
+
 	notifications := make(chan models.Pcf_SMPolCtrl_SmPolicyNotification, 8)
 	server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var notification models.Pcf_SMPolCtrl_SmPolicyNotification
@@ -248,6 +250,23 @@ func TestMediaReplacementReportsRemovedRules(t *testing.T) {
 	session.AppSessionContext.AscReqData.MedComponents = map[string]models.Pcf_PolAuth_MediaComponent{"1": *initial}
 	session.RelatedPccRuleIds["1-7"] = rule.PccRuleId
 	session.PccRuleIdMapToCompId[rule.PccRuleId] = "1-7"
+	// Seed the AF's existing subscription as if it arrived with session creation.
+	subscription := &models.Pcf_PolAuth_EventsSubscReqData{
+		NotifUri: "http://af.example/allocation",
+		Events: []models.Pcf_PolAuth_AfEventSubscription{
+			{Event: models.Pcf_PolAuth_AfEvent_SUCCESSFUL_RESOURCES_ALLOCATION},
+			{Event: models.Pcf_PolAuth_AfEvent_FAILED_RESOURCES_ALLOCATION},
+		},
+	}
+	session.AppSessionContext.AscReqData.EvSubsc = subscription
+	session.EventUri = subscription.NotifUri
+	session.Events = map[models.Pcf_PolAuth_AfEvent]models.Pcf_PolAuth_AfNotifMethod{
+		models.Pcf_PolAuth_AfEvent_SUCCESSFUL_RESOURCES_ALLOCATION: models.Pcf_PolAuth_AfNotifMethod_EVENT_DETECTION,
+		models.Pcf_PolAuth_AfEvent_FAILED_RESOURCES_ALLOCATION:     models.Pcf_PolAuth_AfNotifMethod_EVENT_DETECTION,
+	}
+	policy.PolicyDecision.PolicyCtrlReqTriggers = []models.Pcf_SMPolCtrl_PolicyControlRequestTrigger{
+		models.Pcf_SMPolCtrl_PolicyControlRequestTrigger_SUCC_RES_ALLO,
+	}
 	previous := rule.PccRuleId
 	receive := func() *models.Pcf_SMPolCtrl_SmPolicyDecision {
 		t.Helper()
@@ -263,16 +282,18 @@ func TestMediaReplacementReportsRemovedRules(t *testing.T) {
 		t.Helper()
 		response := httptest.NewRecorder()
 		c, _ := gin.CreateTestContext(response)
-		p.HandleModAppSessionContext(c, aniTestAppSessionID, models.Pcf_PolAuth_AppSessionContextUpdateData{
+		update := models.Pcf_PolAuth_AppSessionContextUpdateData{
 			MedComponents: map[string]*models.Pcf_PolAuth_MediaComponentRm{"1": component},
-			EvSubsc: &models.Pcf_PolAuth_EventsSubscReqDataRm{Events: []models.Pcf_PolAuth_AfEventSubscription{{
-				Event: models.Pcf_PolAuth_AfEvent_SUCCESSFUL_RESOURCES_ALLOCATION,
-			}}},
-		})
+		}
+		if resendSubscription {
+			update.EvSubsc = &models.Pcf_PolAuth_EventsSubscReqDataRm{Events: subscription.Events}
+		}
+		p.HandleModAppSessionContext(c, aniTestAppSessionID, update)
 		require.Equal(t, http.StatusOK, response.Code, response.Body.String())
 		return receive()
 	}
 	for _, id := range []int32{8, 9} {
+		resendSubscription = id == 8 // The second replacement omits evSubsc.
 		decision := modify(media(id, 5200+int(id)))
 		require.Contains(t, decision.PccRules, previous, "omission would retain the old SMF rule")
 		require.Nil(t, decision.PccRules[previous])
@@ -281,6 +302,17 @@ func TestMediaReplacementReportsRemovedRules(t *testing.T) {
 		current := session.RelatedPccRuleIds[key]
 		require.NotEmpty(t, current)
 		require.NotNil(t, decision.PccRules[current])
+		require.Same(t, subscription, session.AppSessionContext.AscReqData.EvSubsc)
+		require.Equal(t, subscription.NotifUri, session.EventUri)
+		require.Contains(t, session.Events, models.Pcf_PolAuth_AfEvent_SUCCESSFUL_RESOURCES_ALLOCATION)
+		require.Contains(t, session.Events, models.Pcf_PolAuth_AfEvent_FAILED_RESOURCES_ALLOCATION)
+		require.Contains(t, decision.PolicyCtrlReqTriggers, models.Pcf_SMPolCtrl_PolicyControlRequestTrigger_SUCC_RES_ALLO)
+		require.Equal(t, []models.Pcf_SMPolCtrl_RequestedRuleData{{
+			RefPccRuleIds: []string{current},
+			ReqData: []models.Pcf_SMPolCtrl_RequestedRuleDataType{
+				models.Pcf_SMPolCtrl_RequestedRuleDataType_SUCC_RES_ALLO,
+			},
+		}}, decision.LastReqRuleData, "replacement rule still needs its own allocation report")
 		require.Len(t, policy.PolicyDecision.PccRules, 1)
 		require.Contains(t, session.AppSessionContext.AscReqData.MedComponents["1"].MedSubComps, strconv.Itoa(int(id)))
 		previous = current
@@ -294,6 +326,21 @@ func TestMediaReplacementReportsRemovedRules(t *testing.T) {
 	// Reinstall, then exercise the ordinary AF DELETE after a replacement history.
 	modify(media(10, 5210))
 	current := session.RelatedPccRuleIds["1-10"]
+	require.NotEmpty(t, current)
+	// Omission preserves the subscription; DELETE explicitly withdraws it.
+	deleted := httptest.NewRecorder()
+	deleteContext, _ := gin.CreateTestContext(deleted)
+	p.HandleDeleteEventsSubscContext(deleteContext, aniTestAppSessionID)
+	require.Equal(t, http.StatusNoContent, deleteContext.Writer.Status())
+	decision = receive()
+	require.NotContains(t, decision.PolicyCtrlReqTriggers, models.Pcf_SMPolCtrl_PolicyControlRequestTrigger_SUCC_RES_ALLO)
+	require.Nil(t, session.AppSessionContext.AscReqData.EvSubsc)
+	require.Empty(t, session.Events)
+	require.Empty(t, session.EventUri)
+	resendSubscription = false
+	decision = modify(media(11, 5211))
+	require.Empty(t, decision.LastReqRuleData, "media-only PATCH must not recreate a deleted subscription")
+	current = session.RelatedPccRuleIds["1-11"]
 	require.NotEmpty(t, current)
 	response := httptest.NewRecorder()
 	c, _ := gin.CreateTestContext(response)
