@@ -1,7 +1,9 @@
 package processor
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"strconv"
@@ -1016,6 +1018,12 @@ func (p *Processor) HandleModAppSessionContext(
 		}
 		appSessCtx.AscReqData.MedComponents[compN] = *component
 	}
+	// Clear only an explicitly null evSubsc, after request validation succeeded.
+	if removesEventsSubscription(c) {
+		appSession.Events = nil
+		appSession.EventUri = ""
+		appSessCtx.AscReqData.EvSubsc = nil
+	}
 	// The app session owns the rules now: commit.
 	committed = true
 	appSessCtx.EvsNotif = &models.Pcf_PolAuth_EventsNotification{}
@@ -1054,7 +1062,7 @@ func (p *Processor) HandleModAppSessionContext(
 	// TODO: MPS Service
 	logger.PolicyAuthLog.Tracef("App Session Id[%s] Updated", appSessionId)
 
-	smPolicy.ArrangeExistEventSubscription()
+	updateSMpolicy = smPolicy.ArrangeExistEventSubscription() || updateSMpolicy
 
 	// Send Notification to SMF
 	allocationDecision := requestRuleAllocationReports(smPolicy.PolicyDecision, appSession)
@@ -1080,6 +1088,27 @@ func (p *Processor) HandleModAppSessionContext(
 		logger.PolicyAuthLog.Tracef("Send SM Policy[%s] Update Notification", smPolicyID)
 	}
 	c.JSON(http.StatusOK, appSessCtx)
+}
+
+// Raw JSON is cached at the HTTP boundary before the generated model loses null presence.
+// Accept both the standard ascReqData envelope and the legacy unwrapped parser.
+func removesEventsSubscription(c *gin.Context) bool {
+	cached, _ := c.Get(gin.BodyBytesKey)
+	raw, ok := cached.([]byte)
+	if !ok {
+		return false
+	}
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &fields); err != nil {
+		return false
+	}
+	if request, wrapped := fields["ascReqData"]; wrapped {
+		fields = nil
+		if err := json.Unmarshal(request, &fields); err != nil {
+			return false
+		}
+	}
+	return bytes.Equal(bytes.TrimSpace(fields["evSubsc"]), []byte("null"))
 }
 
 // HandleDeleteEventsSubsc - deletes the Events Subscription subresource

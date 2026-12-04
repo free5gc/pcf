@@ -286,6 +286,9 @@ func (s *Server) HTTPModAppSession(c *gin.Context) {
 		return
 	}
 
+	// Preserve field presence: generated pointer fields conflate omission and null.
+	c.Set(gin.BodyBytesKey, requestBody)
+
 	appSessionId := c.Params.ByName("appSessionId")
 	if appSessionId == "" {
 		problemDetails := &models.ProblemDetails{
