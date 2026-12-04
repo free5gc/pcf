@@ -164,6 +164,11 @@ func TestInfluenceNotificationAllocation(t *testing.T) {
 					seed[len(seed)-1].Value = 123
 				}
 				mt.AddMockResponses(find(seed))
+				// The holder owns rating group 1, so read i allocates group i+2;
+				// a valid template allocation looks that group up before taking it.
+				if int64(i)+2 <= tc.maxID && (tc.fault != "charging" || i != 1) {
+					mt.AddMockResponses(find())
+				}
 			}
 			if tc.success || tc.fault == "response" {
 				for i := 0; i < 2; i++ {

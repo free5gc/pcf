@@ -38,11 +38,51 @@ func newSmPolicyCreation(ue *pcf_context.UeContext, policyID string,
 }
 
 func (creation *smPolicyCreation) allocateRatingGroup() (int64, error) {
-	id, err := creation.generator.Allocate()
+	id, err := allocateUnusedRatingGroup(creation.generator, creation.ue.Supi, chargingQueryStrength)
 	if err == nil {
 		creation.allocated = append(creation.allocated, id)
 	}
 	return id, err
+}
+
+const (
+	// chargingQueryStrength is the collation strength used for charging data
+	// queries: 2 means case-insensitive.
+	chargingQueryStrength = 2
+	// maxRatingGroupProbes bounds how many rating groups one allocation may skip
+	// because a session charging copy already owns them.
+	maxRatingGroupProbes = 1024
+)
+
+// allocateUnusedRatingGroup allocates a rating group that has no session
+// charging copy for supi in MongoDB.
+//
+// The generator lives in memory and restarts from its minimum value, while
+// session charging copies persist: they are kept on subscriber deletion, and a
+// core network stopped without releasing its sessions leaves them behind. CHF
+// looks a copy up by ueId and ratingGroup, so reusing such a group would make
+// the new copy collide with the old one. A group found in use stays allocated,
+// so this PCF never offers it again.
+//
+// A failed lookup does not block allocation: the insert that follows checks
+// for an existing copy again and reports the collision.
+func allocateUnusedRatingGroup(generator *idgenerator.IDGenerator, supi string, strength int) (int64, error) {
+	for range maxRatingGroupProbes {
+		id, err := generator.Allocate()
+		if err != nil {
+			return 0, err
+		}
+		existing, err := mongoapi.RestfulAPIGetOne(chargingDataColl, bson.M{"ueId": supi, "ratingGroup": int32(id)}, strength)
+		if err != nil {
+			logger.SmPolicyLog.Warnf("Check charging data of rating group %d for %s: %v", id, supi, err)
+			return id, nil
+		}
+		if existing == nil {
+			return id, nil
+		}
+		logger.SmPolicyLog.Infof("Skip rating group %d: %s already has charging data for it", id, supi)
+	}
+	return 0, fmt.Errorf("no unused rating group for %s after %d attempts", supi, maxRatingGroupProbes)
 }
 
 func (creation *smPolicyCreation) putChargingData(data map[string]interface{}, ratingGroup int32, strength int) error {

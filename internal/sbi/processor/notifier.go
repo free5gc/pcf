@@ -131,7 +131,7 @@ func (p *Processor) HandleInfluenceDataUpdateNotify(
 					return
 				}
 				if chargingInterface != nil {
-					rg, err1 := p.Context().RatingGroupIdGenerator.Allocate()
+					rg, err1 := allocateUnusedRatingGroup(p.Context().RatingGroupIdGenerator, ue.Supi, chargingQueryStrength)
 					if err1 != nil {
 						logger.SmPolicyLog.Error("rating group allocate error")
 						problemDetails := util.GetProblemDetail("rating group allocate error", util.INSUFFICIENT_RESOURCES)
