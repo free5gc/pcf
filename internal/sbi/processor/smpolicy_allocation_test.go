@@ -139,8 +139,11 @@ func chargingSeed() bson.D {
 	}
 }
 
+// mockChargingInsert answers one rating group allocation (no charging copy owns
+// the group yet) followed by the insert of its session charging copy.
 func mockChargingInsert(mt *mtest.T) {
-	mt.AddMockResponses(mockFind(chargingDataColl), mtest.CreateSuccessResponse(bson.E{Key: "n", Value: 1}))
+	mt.AddMockResponses(mockFind(chargingDataColl), mockFind(chargingDataColl),
+		mtest.CreateSuccessResponse(bson.E{Key: "n", Value: 1}))
 }
 
 func assertProblem(t *testing.T, response *httptest.ResponseRecorder, status int, cause string) {
@@ -629,7 +632,8 @@ func TestCreateSmPolicyChargingWriteFailureRollsBack(t *testing.T) {
 			}
 			mt.AddMockResponses(
 				mockFind(chargingDataColl, chargingSeed()),
-				mockFind(chargingDataColl),
+				mockFind(chargingDataColl), // rating group lookup
+				mockFind(chargingDataColl), // insert existence check
 				mtest.CreateWriteConcernErrorResponse(mtest.WriteConcernError{
 					Code: 64, Message: "injected write acknowledgement failure",
 				}),
@@ -692,6 +696,100 @@ func TestCreateSmPolicyChargingWriteFailureRollsBack(t *testing.T) {
 			}
 			if _, err := generator.Allocate(); err == nil {
 				mt.Fatal("old or unconfirmed rating group was freed")
+			}
+		})
+	}
+}
+
+// Session charging copies outlive the PCF's in-memory rating group allocator,
+// e.g. after the core network stops without releasing its sessions. A new
+// session must not take a rating group that such a copy still owns.
+func TestCreateSmPolicySkipsRatingGroupsWithChargingData(t *testing.T) {
+	mt := mtest.New(t, mtest.NewOptions().ClientType(mtest.Mock))
+	for _, tc := range []struct {
+		name        string
+		lookups     func(supi string) []bson.D
+		wantGroup   int32
+		wantSkipped []int64
+	}{
+		{
+			name: "stale copies own groups 1 and 2",
+			lookups: func(supi string) []bson.D {
+				stale := func(group int32) bson.D {
+					return mockFind(chargingDataColl, bson.D{
+						{Key: "ueId", Value: supi},
+						{Key: "ratingGroup", Value: group},
+					})
+				}
+				return []bson.D{stale(1), stale(2), mockFind(chargingDataColl)}
+			},
+			wantGroup:   3,
+			wantSkipped: []int64{1, 2},
+		},
+		{
+			name: "failed lookup does not block allocation",
+			lookups: func(string) []bson.D {
+				return []bson.D{mtest.CreateCommandErrorResponse(mtest.CommandError{
+					Code: 2, Message: "injected find failure",
+				})}
+			},
+			wantGroup: 1,
+		},
+	} {
+		mt.Run(tc.name, func(mt *mtest.T) {
+			const maxRatingGroup = 4
+			p, ue, request := allocationTestProcessor(mt.T, mt, maxRatingGroup, 0)
+			generator := p.Context().RatingGroupIdGenerator
+			policyID := fmt.Sprintf("%s-%d", ue.Supi, request.PduSessionId)
+
+			mt.AddMockResponses(mockFind(qosFlowDataColl), mockFind(flowRuleDataColl),
+				mockFind(chargingDataColl, chargingSeed()))
+			mt.AddMockResponses(tc.lookups(ue.Supi)...)
+			mt.AddMockResponses(mockFind(chargingDataColl), mtest.CreateSuccessResponse(bson.E{Key: "n", Value: 1}))
+
+			response := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(response)
+			p.HandleCreateSmPolicyRequest(c, request)
+			if response.Code != http.StatusCreated {
+				mt.Fatalf("create failed: HTTP %d, body %s", response.Code, response.Body.String())
+			}
+			if !reflect.DeepEqual(ue.RatingGroupData[policyID], []int32{tc.wantGroup}) {
+				mt.Fatalf("session owns rating groups %v, want [%d]", ue.RatingGroupData[policyID], tc.wantGroup)
+			}
+
+			var inserted []int32
+			for _, event := range mt.GetAllStartedEvents() {
+				if event.CommandName != "insert" {
+					continue
+				}
+				docs, err := event.Command.Lookup("documents").Array().Values()
+				if err != nil || len(docs) != 1 {
+					mt.Fatalf("unexpected insert: %v", event.Command)
+				}
+				doc := docs[0].Document()
+				if doc.Lookup("ueId").StringValue() != ue.Supi {
+					mt.Fatalf("charging copy inserted for another UE: %v", doc)
+				}
+				inserted = append(inserted, doc.Lookup("ratingGroup").Int32())
+			}
+			if !reflect.DeepEqual(inserted, []int32{tc.wantGroup}) {
+				mt.Fatalf("inserted charging copies for rating groups %v, want [%d]", inserted, tc.wantGroup)
+			}
+
+			// Skipped groups stay reserved: only the never-used groups remain.
+			taken := map[int64]bool{int64(tc.wantGroup): true}
+			for _, id := range tc.wantSkipped {
+				taken[id] = true
+			}
+			for range maxRatingGroup - len(taken) {
+				id, err := generator.Allocate()
+				if err != nil || taken[id] {
+					mt.Fatalf("unexpected available rating group %d: %v", id, err)
+				}
+				taken[id] = true
+			}
+			if _, err := generator.Allocate(); err == nil {
+				mt.Fatal("a skipped or owned rating group was freed")
 			}
 		})
 	}
