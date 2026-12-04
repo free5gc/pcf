@@ -1,7 +1,9 @@
 package processor
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"strconv"
@@ -17,6 +19,7 @@ import (
 	pcf_context "github.com/free5gc/pcf/internal/context"
 	"github.com/free5gc/pcf/internal/logger"
 	"github.com/free5gc/pcf/internal/util"
+	"github.com/free5gc/util/flowdesc"
 	"github.com/free5gc/util/metrics/sbi"
 )
 
@@ -554,11 +557,12 @@ func (p *Processor) postAppSessCtxProcedure(appSessCtx *models.Pcf_PolAuth_AppSe
 	locationHeader := util.GetResourceUri(models.Nrf_NFMgmt_ServiceName_NPCF_POLICYAUTHORIZATION, appSessID)
 	logger.PolicyAuthLog.Infof("App Session Id[%s] Create", appSessID)
 	// Send Notification to SMF
-	if updateSMpolicy {
+	allocationDecision := requestRuleAllocationReports(smPolicy.PolicyDecision, &data)
+	if updateSMpolicy || allocationDecision != smPolicy.PolicyDecision {
 		smPolicyID := fmt.Sprintf("%s-%d", ue.Supi, smPolicy.PolicyContext.PduSessionId)
 		notification := models.Pcf_SMPolCtrl_SmPolicyNotification{
 			ResourceUri:      util.GetResourceUri(models.Nrf_NFMgmt_ServiceName_NPCF_SMPOLICYCONTROL, smPolicyID),
-			SmPolicyDecision: smPolicy.PolicyDecision,
+			SmPolicyDecision: allocationDecision,
 		}
 		go p.SendSMPolicyUpdateNotification(smPolicy.PolicyContext.NotificationUri, &notification)
 	}
@@ -780,6 +784,8 @@ func (p *Processor) HandleModAppSessionContext(
 	// Event Subscription
 	eventSubs := make(map[models.Pcf_PolAuth_AfEvent]models.Pcf_PolAuth_AfNotifMethod)
 	updateSMpolicy := false
+	deletedMediaRules := models.Pcf_SMPolCtrl_SmPolicyDecision{}
+	updatedMedia := make(map[string]*models.Pcf_PolAuth_MediaComponent)
 
 	if appSessionContextUpdateData.MedComponents != nil {
 		precedence := getAvailablePrecedence(smPolicy.PolicyDecision.PccRules)
@@ -791,7 +797,8 @@ func (p *Processor) HandleModAppSessionContext(
 				return
 			}
 			medComp := transferMedCompRmToMedComp(medCompRm)
-			removeMediaComp(appSession, compN)
+			removeMediaComp(appSession, compN, &deletedMediaRules)
+			updatedMedia[compN] = medComp
 			if zero.IsZero(medComp) {
 				// remove MediaComp(media Comp is null)
 				continue
@@ -974,12 +981,9 @@ func (p *Processor) HandleModAppSessionContext(
 		if appSessionContextUpdateData.EvSubsc.ReqAnis != nil {
 			appSessCtx.AscReqData.EvSubsc.ReqAnis = appSessionContextUpdateData.EvSubsc.ReqAnis
 		}
-	} else {
-		// remove eventSubs
-		appSession.Events = nil
-		appSession.EventUri = ""
-		appSessCtx.AscReqData.EvSubsc = nil
 	}
+	// An omitted evSubsc does not modify the existing subscription (JSON Merge Patch).
+	// Keep Events and EventUri too: they drive N7 allocation requests and AF delivery.
 
 	// Modification provisioning of sponsored connectivity information
 	if appSessionContextUpdateData.AspId != "" && appSessionContextUpdateData.SponId != "" {
@@ -1003,6 +1007,22 @@ func (p *Processor) HandleModAppSessionContext(
 	if len(relatedPccRuleIds) > 0 {
 		appSession.RelatedPccRuleIds = relatedPccRuleIds
 		appSession.PccRuleIdMapToCompId = reverseStringMap(relatedPccRuleIds)
+	}
+	// Keep the replacement so the next update can find and remove its rules too.
+	for compN, component := range updatedMedia {
+		if component == nil {
+			continue
+		}
+		if appSessCtx.AscReqData.MedComponents == nil {
+			appSessCtx.AscReqData.MedComponents = make(map[string]models.Pcf_PolAuth_MediaComponent)
+		}
+		appSessCtx.AscReqData.MedComponents[compN] = *component
+	}
+	// Clear only an explicitly null evSubsc, after request validation succeeded.
+	if removesEventsSubscription(c) {
+		appSession.Events = nil
+		appSession.EventUri = ""
+		appSessCtx.AscReqData.EvSubsc = nil
 	}
 	// The app session owns the rules now: commit.
 	committed = true
@@ -1042,19 +1062,53 @@ func (p *Processor) HandleModAppSessionContext(
 	// TODO: MPS Service
 	logger.PolicyAuthLog.Tracef("App Session Id[%s] Updated", appSessionId)
 
-	smPolicy.ArrangeExistEventSubscription()
+	updateSMpolicy = smPolicy.ArrangeExistEventSubscription() || updateSMpolicy
 
 	// Send Notification to SMF
-	if updateSMpolicy {
+	allocationDecision := requestRuleAllocationReports(smPolicy.PolicyDecision, appSession)
+	if len(deletedMediaRules.PccRules) != 0 {
+		// N7 omissions retain existing rules; explicit null entries remove them.
+		// Keep those tombstones out of the stored, current policy decision.
+		update := *allocationDecision
+		update.PccRules = withDeletedPolicyEntries(update.PccRules, deletedMediaRules.PccRules)
+		update.Conds = withDeletedPolicyEntries(update.Conds, deletedMediaRules.Conds)
+		update.ChgDecs = withDeletedPolicyEntries(update.ChgDecs, deletedMediaRules.ChgDecs)
+		update.TraffContDecs = withDeletedPolicyEntries(update.TraffContDecs, deletedMediaRules.TraffContDecs)
+		update.UmDecs = withDeletedPolicyEntries(update.UmDecs, deletedMediaRules.UmDecs)
+		allocationDecision = &update
+		updateSMpolicy = true
+	}
+	if updateSMpolicy || allocationDecision != smPolicy.PolicyDecision {
 		smPolicyID := fmt.Sprintf("%s-%d", smPolicy.PcfUe.Supi, smPolicy.PolicyContext.PduSessionId)
 		notification := models.Pcf_SMPolCtrl_SmPolicyNotification{
 			ResourceUri:      util.GetResourceUri(models.Nrf_NFMgmt_ServiceName_NPCF_SMPOLICYCONTROL, smPolicyID),
-			SmPolicyDecision: smPolicy.PolicyDecision,
+			SmPolicyDecision: allocationDecision,
 		}
 		go p.SendSMPolicyUpdateNotification(smPolicy.PolicyContext.NotificationUri, &notification)
 		logger.PolicyAuthLog.Tracef("Send SM Policy[%s] Update Notification", smPolicyID)
 	}
 	c.JSON(http.StatusOK, appSessCtx)
+}
+
+// Raw JSON is cached at the HTTP boundary before the generated model loses null presence.
+// Accept both the standard ascReqData envelope and the legacy unwrapped parser.
+func removesEventsSubscription(c *gin.Context) bool {
+	cached, _ := c.Get(gin.BodyBytesKey)
+	raw, ok := cached.([]byte)
+	if !ok {
+		return false
+	}
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &fields); err != nil {
+		return false
+	}
+	if request, wrapped := fields["ascReqData"]; wrapped {
+		fields = nil
+		if err := json.Unmarshal(request, &fields); err != nil {
+			return false
+		}
+	}
+	return bytes.Equal(bytes.TrimSpace(fields["evSubsc"]), []byte("null"))
 }
 
 // HandleDeleteEventsSubsc - deletes the Events Subscription subresource
@@ -1262,11 +1316,12 @@ func (p *Processor) HandleUpdateEventsSubscContext(
 	changed := appSession.SmPolicyData.ArrangeExistEventSubscription()
 
 	// Send Notification to SMF
-	if updataSmPolicy || changed {
+	allocationDecision := requestRuleAllocationReports(smPolicy.PolicyDecision, appSession)
+	if updataSmPolicy || changed || allocationDecision != smPolicy.PolicyDecision {
 		smPolicyID := fmt.Sprintf("%s-%d", smPolicy.PcfUe.Supi, smPolicy.PolicyContext.PduSessionId)
 		notification := models.Pcf_SMPolCtrl_SmPolicyNotification{
 			ResourceUri:      util.GetResourceUri(models.Nrf_NFMgmt_ServiceName_NPCF_SMPOLICYCONTROL, smPolicyID),
-			SmPolicyDecision: smPolicy.PolicyDecision,
+			SmPolicyDecision: allocationDecision,
 		}
 		go p.SendSMPolicyUpdateNotification(smPolicy.PolicyContext.NotificationUri, &notification)
 		logger.PolicyAuthLog.Tracef("Send SM Policy[%s] Update Notification", smPolicyID)
@@ -1598,20 +1653,36 @@ func getFlowInfos(subComp *models.Pcf_PolAuth_MediaSubComponent) ([]models.Pcf_S
 	return flows, nil
 }
 
-func flowDescFromN5toN7(n5Flow string) (n7Flow string, direction models.Pcf_SMPolCtrl_FlowDirection, err error) {
-	if strings.HasPrefix(n5Flow, "permit out") {
-		n7Flow = n5Flow
-		direction = models.Pcf_SMPolCtrl_FlowDirection_DOWNLINK
-	} else if strings.HasPrefix(n5Flow, "permit in") {
-		n7Flow = strings.ReplaceAll(n5Flow, "permit in", "permit out")
-		direction = models.Pcf_SMPolCtrl_FlowDirection_UPLINK
-	} else if strings.HasPrefix(n5Flow, "permit inout") {
-		n7Flow = strings.ReplaceAll(n5Flow, "permit inout", "permit out")
-		direction = models.Pcf_SMPolCtrl_FlowDirection_BIDIRECTIONAL
-	} else {
-		err = fmt.Errorf("invaild flow Description[%s]", n5Flow)
+func flowDescFromN5toN7(n5Flow string) (string, models.Pcf_SMPolCtrl_FlowDirection, error) {
+	fields := strings.Fields(n5Flow)
+	if len(fields) < 2 || fields[0] != "permit" {
+		return "", "", fmt.Errorf("invalid flow description %q", n5Flow)
 	}
-	return
+	var direction models.Pcf_SMPolCtrl_FlowDirection
+	switch fields[1] {
+	case "out":
+		direction = models.Pcf_SMPolCtrl_FlowDirection_DOWNLINK
+	case "in":
+		direction = models.Pcf_SMPolCtrl_FlowDirection_UPLINK
+	case "inout":
+		direction = models.Pcf_SMPolCtrl_FlowDirection_BIDIRECTIONAL
+	default:
+		return "", "", fmt.Errorf("invalid flow description %q", n5Flow)
+	}
+	fields[1] = "out"
+	rule, err := flowdesc.Decode(strings.Join(fields, " "))
+	if err != nil {
+		return "", "", err
+	}
+	// N7 flow descriptions use downlink orientation even for uplink-only
+	// filters. The UPF reverses addresses and ports for an ACCESS PDR
+	// (TS 29.244 clause 5.2.1A.2A).
+	if direction == models.Pcf_SMPolCtrl_FlowDirection_UPLINK {
+		rule.Src, rule.Dst = rule.Dst, rule.Src
+		rule.SrcPorts, rule.DstPorts = rule.DstPorts, rule.SrcPorts
+	}
+	n7Flow, err := flowdesc.Encode(rule)
+	return n7Flow, direction, err
 }
 
 func updateQosInMedComp(qosData models.Pcf_SMPolCtrl_QosData, comp *models.Pcf_PolAuth_MediaComponent) (models.Pcf_SMPolCtrl_QosData, //nolint:lll
@@ -1872,7 +1943,9 @@ func updateQosInMedSubComp(qosData *models.Pcf_SMPolCtrl_QosData, comp *models.P
 	return updatedQosData, ulExist, dlExist
 }
 
-func removeMediaComp(appSession *pcf_context.AppSessionData, compN string) {
+func removeMediaComp(appSession *pcf_context.AppSessionData, compN string,
+	deleted *models.Pcf_SMPolCtrl_SmPolicyDecision,
+) {
 	idMaps := appSession.RelatedPccRuleIds
 	smPolicy := appSession.SmPolicyData
 	if idMaps != nil {
@@ -1887,7 +1960,7 @@ func removeMediaComp(appSession *pcf_context.AppSessionData, compN string) {
 			for fNum := range comp.MedSubComps {
 				key := fmt.Sprintf("%s-%s", compN, fNum)
 				pccRuleID := idMaps[key]
-				err := smPolicy.RemovePccRule(pccRuleID, nil)
+				err := smPolicy.RemovePccRule(pccRuleID, deleted)
 				if err != nil {
 					logger.PolicyAuthLog.Warn(err.Error())
 				}
@@ -1896,7 +1969,7 @@ func removeMediaComp(appSession *pcf_context.AppSessionData, compN string) {
 			}
 		} else {
 			pccRuleID := idMaps[compN]
-			err := smPolicy.RemovePccRule(pccRuleID, nil)
+			err := smPolicy.RemovePccRule(pccRuleID, deleted)
 			if err != nil {
 				logger.PolicyAuthLog.Warn(err.Error())
 			}
@@ -1905,6 +1978,23 @@ func removeMediaComp(appSession *pcf_context.AppSessionData, compN string) {
 		}
 		delete(appSession.AppSessionContext.AscReqData.MedComponents, compN)
 	}
+}
+
+// A current entry wins if a removed identifier was reused by the same update.
+func withDeletedPolicyEntries[T any](current, deleted map[string]*T) map[string]*T {
+	if len(deleted) == 0 {
+		return current
+	}
+	result := make(map[string]*T, len(current)+len(deleted))
+	for id, entry := range current {
+		result[id] = entry
+	}
+	for id := range deleted {
+		if _, exists := current[id]; !exists {
+			result[id] = nil
+		}
+	}
+	return result
 }
 
 // func removeMediaSubComp(appSession *pcf_context.AppSessionData, compN, fNum string) {

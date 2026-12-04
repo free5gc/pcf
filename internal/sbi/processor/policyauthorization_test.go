@@ -2,11 +2,15 @@ package processor
 
 import (
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"testing"
+	"time"
 
 	"github.com/gin-gonic/gin"
+	"github.com/stretchr/testify/require"
 
 	"github.com/free5gc/openapi/models"
 	pcf_context "github.com/free5gc/pcf/internal/context"
@@ -100,5 +104,350 @@ func TestHandleModAppSessionContextNullMediaComponent(t *testing.T) {
 	}
 	if _, ok := appSession.RelatedPccRuleIds["1"]; ok {
 		t.Error("expected the related PCC rule id of media component \"1\" to be removed")
+	}
+}
+
+func TestRequestRuleAllocationReports(t *testing.T) {
+	event := models.Pcf_PolAuth_AfEvent_SUCCESSFUL_RESOURCES_ALLOCATION
+	decision := &models.Pcf_SMPolCtrl_SmPolicyDecision{
+		PccRules: map[string]*models.Pcf_SMPolCtrl_PccRule{
+			"other": {}, "two": {}, "one": {}, "deleted": nil,
+		},
+	}
+	session := &pcf_context.AppSessionData{
+		PccRuleIdMapToCompId: map[string]string{"two": "1-2", "one": "1-1", "deleted": "1-3"},
+	}
+	require.Same(t, decision, requestRuleAllocationReports(decision, session))
+	session.Events = map[models.Pcf_PolAuth_AfEvent]models.Pcf_PolAuth_AfNotifMethod{event: ""}
+	update := requestRuleAllocationReports(decision, session)
+	require.Empty(t, decision.LastReqRuleData)
+	require.Equal(t, []models.Pcf_SMPolCtrl_RequestedRuleData{{
+		RefPccRuleIds: []string{"one", "two"},
+		ReqData:       []models.Pcf_SMPolCtrl_RequestedRuleDataType{models.Pcf_SMPolCtrl_RequestedRuleDataType_SUCC_RES_ALLO},
+	}}, update.LastReqRuleData)
+}
+
+func TestRequestRuleAllocationReportsPreservesAccessNetworkInfo(t *testing.T) {
+	ani := models.Pcf_SMPolCtrl_RequestedRuleData{
+		RefPccRuleIds: []string{"location-rule"},
+		ReqData: []models.Pcf_SMPolCtrl_RequestedRuleDataType{
+			models.Pcf_SMPolCtrl_RequestedRuleDataType_USER_LOC_INFO,
+		},
+	}
+	decision := &models.Pcf_SMPolCtrl_SmPolicyDecision{
+		PccRules:        map[string]*models.Pcf_SMPolCtrl_PccRule{"qos-rule": {}},
+		LastReqRuleData: []models.Pcf_SMPolCtrl_RequestedRuleData{ani},
+	}
+	session := &pcf_context.AppSessionData{
+		PccRuleIdMapToCompId: map[string]string{"qos-rule": "1-7"},
+		Events: map[models.Pcf_PolAuth_AfEvent]models.Pcf_PolAuth_AfNotifMethod{
+			models.Pcf_PolAuth_AfEvent_SUCCESSFUL_RESOURCES_ALLOCATION: "",
+		},
+	}
+	update := requestRuleAllocationReports(decision, session)
+	require.Equal(t, []models.Pcf_SMPolCtrl_RequestedRuleData{
+		ani,
+		{
+			RefPccRuleIds: []string{"qos-rule"},
+			ReqData: []models.Pcf_SMPolCtrl_RequestedRuleDataType{
+				models.Pcf_SMPolCtrl_RequestedRuleDataType_SUCC_RES_ALLO,
+			},
+		},
+	}, update.LastReqRuleData)
+	decision.LastReqRuleData[0].RefPccRuleIds[0] = "other"
+	decision.LastReqRuleData[0].ReqData[0] = models.Pcf_SMPolCtrl_RequestedRuleDataType_MS_TIME_ZONE
+	require.Equal(t, []string{"location-rule"}, update.LastReqRuleData[0].RefPccRuleIds)
+	require.Equal(t, []models.Pcf_SMPolCtrl_RequestedRuleDataType{
+		models.Pcf_SMPolCtrl_RequestedRuleDataType_USER_LOC_INFO,
+	}, update.LastReqRuleData[0].ReqData)
+}
+
+func TestN5FlowDescriptionsUseDownlinkOrientationOnN7(t *testing.T) {
+	for _, tc := range []struct {
+		name, input, want string
+		direction         models.Pcf_SMPolCtrl_FlowDirection
+	}{
+		{
+			"downlink", "permit out 17 from 192.0.2.1 5201 to 10.60.0.1 40000",
+			"permit out 17 from 192.0.2.1 5201 to 10.60.0.1 40000", models.Pcf_SMPolCtrl_FlowDirection_DOWNLINK,
+		},
+		{
+			"uplink", "permit in 17 from 10.60.0.1 40000 to 192.0.2.1 5201",
+			"permit out 17 from 192.0.2.1 5201 to 10.60.0.1 40000", models.Pcf_SMPolCtrl_FlowDirection_UPLINK,
+		},
+		{
+			"uplink wildcard", "permit in ip from assigned to any",
+			"permit out ip from any to assigned", models.Pcf_SMPolCtrl_FlowDirection_UPLINK,
+		},
+		{
+			"bidirectional", "permit inout 17 from 192.0.2.1 5201 to 10.60.0.1",
+			"permit out 17 from 192.0.2.1 5201 to 10.60.0.1", models.Pcf_SMPolCtrl_FlowDirection_BIDIRECTIONAL,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			actual, direction, err := flowDescFromN5toN7(tc.input)
+			require.NoError(t, err)
+			require.Equal(t, tc.want, actual)
+			require.Equal(t, tc.direction, direction)
+		})
+	}
+	for _, invalid := range []string{
+		"", "permit inward ip from any to assigned", "permit in 17 from",
+		"deny in 17 from 10.60.0.1 40000 to 192.0.2.1 5201",
+		"deny out 17 from 192.0.2.1 5201 to 10.60.0.1 40000",
+		"deny inout ip from any to assigned",
+	} {
+		_, _, err := flowDescFromN5toN7(invalid)
+		require.Error(t, err, invalid)
+	}
+}
+
+// Follow media replacement all the way to the N7 notification, then delete the AF session.
+func TestMediaReplacementReportsRemovedRules(t *testing.T) {
+	resendSubscription := true
+
+	notifications := make(chan models.Pcf_SMPolCtrl_SmPolicyNotification, 8)
+	server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var notification models.Pcf_SMPolCtrl_SmPolicyNotification
+		if err := json.NewDecoder(r.Body).Decode(&notification); err != nil {
+			t.Error(err)
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		notifications <- notification
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	protocols := new(http.Protocols)
+	protocols.SetHTTP1(true)
+	protocols.SetUnencryptedHTTP2(true)
+	server.Config.Protocols = protocols
+	server.Start()
+	t.Cleanup(server.Close)
+	p, session := newAniTestSession(t, noNetLocSuppFeat, noNetLocSuppFeat)
+	policy := session.SmPolicyData
+	policy.PolicyContext.NotificationUri = server.URL
+	policy.PccRuleIdGenerator = 1
+	policy.PackFiltMapToPccRuleId = make(map[string]string)
+	session.RelatedPccRuleIds = make(map[string]string)
+	session.PccRuleIdMapToCompId = make(map[string]string)
+
+	media := func(flow int32, port int) *models.Pcf_PolAuth_MediaComponentRm {
+		return &models.Pcf_PolAuth_MediaComponentRm{
+			MedCompN: 1,
+			MedSubComps: map[string]*models.Pcf_PolAuth_MediaSubComponentRm{
+				strconv.Itoa(int(flow)): {FNum: flow, FDescs: []string{
+					fmt.Sprintf("permit in 17 from 10.60.0.1 to 10.100.200.50 %d", port),
+					fmt.Sprintf("permit out 17 from 10.100.200.50 %d to 10.60.0.1", port),
+				}},
+			},
+		}
+	}
+	// Seed an existing media/PCC rule, as created by the initial AF request.
+	initial := transferMedCompRmToMedComp(media(7, 5201))
+	flow := initial.MedSubComps["7"]
+	rule, problem := handleMediaSubComponent(policy, initial, &flow, 9, nil)
+	require.Nil(t, problem)
+	session.AppSessionContext.AscReqData.MedComponents = map[string]models.Pcf_PolAuth_MediaComponent{"1": *initial}
+	session.RelatedPccRuleIds["1-7"] = rule.PccRuleId
+	session.PccRuleIdMapToCompId[rule.PccRuleId] = "1-7"
+	// Seed the AF's existing subscription as if it arrived with session creation.
+	subscription := &models.Pcf_PolAuth_EventsSubscReqData{
+		NotifUri: "http://af.example/allocation",
+		Events: []models.Pcf_PolAuth_AfEventSubscription{
+			{Event: models.Pcf_PolAuth_AfEvent_SUCCESSFUL_RESOURCES_ALLOCATION},
+			{Event: models.Pcf_PolAuth_AfEvent_FAILED_RESOURCES_ALLOCATION},
+		},
+	}
+	session.AppSessionContext.AscReqData.EvSubsc = subscription
+	session.EventUri = subscription.NotifUri
+	session.Events = map[models.Pcf_PolAuth_AfEvent]models.Pcf_PolAuth_AfNotifMethod{
+		models.Pcf_PolAuth_AfEvent_SUCCESSFUL_RESOURCES_ALLOCATION: models.Pcf_PolAuth_AfNotifMethod_EVENT_DETECTION,
+		models.Pcf_PolAuth_AfEvent_FAILED_RESOURCES_ALLOCATION:     models.Pcf_PolAuth_AfNotifMethod_EVENT_DETECTION,
+	}
+	policy.PolicyDecision.PolicyCtrlReqTriggers = []models.Pcf_SMPolCtrl_PolicyControlRequestTrigger{
+		models.Pcf_SMPolCtrl_PolicyControlRequestTrigger_SUCC_RES_ALLO,
+	}
+	previous := rule.PccRuleId
+	receive := func() *models.Pcf_SMPolCtrl_SmPolicyDecision {
+		t.Helper()
+		select {
+		case notification := <-notifications:
+			return notification.SmPolicyDecision
+		case <-time.After(3 * time.Second):
+			t.Fatal("missing N7 update notification")
+			return nil
+		}
+	}
+	modify := func(component *models.Pcf_PolAuth_MediaComponentRm) *models.Pcf_SMPolCtrl_SmPolicyDecision {
+		t.Helper()
+		response := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(response)
+		update := models.Pcf_PolAuth_AppSessionContextUpdateData{
+			MedComponents: map[string]*models.Pcf_PolAuth_MediaComponentRm{"1": component},
+		}
+		if resendSubscription {
+			update.EvSubsc = &models.Pcf_PolAuth_EventsSubscReqDataRm{Events: subscription.Events}
+		}
+		p.HandleModAppSessionContext(c, aniTestAppSessionID, update)
+		require.Equal(t, http.StatusOK, response.Code, response.Body.String())
+		return receive()
+	}
+	for _, id := range []int32{8, 9} {
+		resendSubscription = id == 8 // The second replacement omits evSubsc.
+		decision := modify(media(id, 5200+int(id)))
+		require.Contains(t, decision.PccRules, previous, "omission would retain the old SMF rule")
+		require.Nil(t, decision.PccRules[previous])
+		require.NotContains(t, policy.PolicyDecision.PccRules, previous, "tombstones belong only in notifications")
+		key := "1-" + strconv.Itoa(int(id))
+		current := session.RelatedPccRuleIds[key]
+		require.NotEmpty(t, current)
+		require.NotNil(t, decision.PccRules[current])
+		require.Same(t, subscription, session.AppSessionContext.AscReqData.EvSubsc)
+		require.Equal(t, subscription.NotifUri, session.EventUri)
+		require.Contains(t, session.Events, models.Pcf_PolAuth_AfEvent_SUCCESSFUL_RESOURCES_ALLOCATION)
+		require.Contains(t, session.Events, models.Pcf_PolAuth_AfEvent_FAILED_RESOURCES_ALLOCATION)
+		require.Contains(t, decision.PolicyCtrlReqTriggers, models.Pcf_SMPolCtrl_PolicyControlRequestTrigger_SUCC_RES_ALLO)
+		require.Equal(t, []models.Pcf_SMPolCtrl_RequestedRuleData{{
+			RefPccRuleIds: []string{current},
+			ReqData: []models.Pcf_SMPolCtrl_RequestedRuleDataType{
+				models.Pcf_SMPolCtrl_RequestedRuleDataType_SUCC_RES_ALLO,
+			},
+		}}, decision.LastReqRuleData, "replacement rule still needs its own allocation report")
+		require.Len(t, policy.PolicyDecision.PccRules, 1)
+		require.Contains(t, session.AppSessionContext.AscReqData.MedComponents["1"].MedSubComps, strconv.Itoa(int(id)))
+		previous = current
+	}
+	decision := modify(nil)
+	require.Contains(t, decision.PccRules, previous)
+	require.Nil(t, decision.PccRules[previous])
+	require.Empty(t, policy.PolicyDecision.PccRules)
+	require.Empty(t, session.RelatedPccRuleIds)
+	require.NotContains(t, session.AppSessionContext.AscReqData.MedComponents, "1")
+	// Reinstall, then exercise the ordinary AF DELETE after a replacement history.
+	modify(media(10, 5210))
+	current := session.RelatedPccRuleIds["1-10"]
+	require.NotEmpty(t, current)
+	// Omission preserves the subscription; DELETE explicitly withdraws it.
+	deleted := httptest.NewRecorder()
+	deleteContext, _ := gin.CreateTestContext(deleted)
+	p.HandleDeleteEventsSubscContext(deleteContext, aniTestAppSessionID)
+	require.Equal(t, http.StatusNoContent, deleteContext.Writer.Status())
+	decision = receive()
+	require.NotContains(t, decision.PolicyCtrlReqTriggers, models.Pcf_SMPolCtrl_PolicyControlRequestTrigger_SUCC_RES_ALLO)
+	require.Nil(t, session.AppSessionContext.AscReqData.EvSubsc)
+	require.Empty(t, session.Events)
+	require.Empty(t, session.EventUri)
+	resendSubscription = false
+	decision = modify(media(11, 5211))
+	require.Empty(t, decision.LastReqRuleData, "media-only PATCH must not recreate a deleted subscription")
+	current = session.RelatedPccRuleIds["1-11"]
+	require.NotEmpty(t, current)
+	response := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(response)
+	p.HandleDeleteAppSessionContext(c, aniTestAppSessionID, nil)
+	require.Contains(t, []int{http.StatusOK, http.StatusNoContent}, response.Code, response.Body.String())
+	decision = receive()
+	require.Contains(t, decision.PccRules, current)
+	require.Nil(t, decision.PccRules[current])
+	require.Empty(t, policy.PolicyDecision.PccRules)
+}
+
+func TestPatchEventSubscriptionPresence(t *testing.T) {
+	for _, tc := range []struct {
+		name, body              string
+		shared, removed, notify bool
+		status                  int
+	}{
+		{"omitted", `{"ascReqData":{}}`, false, false, true, 200},
+		{"object", `{"ascReqData":{"evSubsc":{"events":[{"event":"SUCCESSFUL_RESOURCES_ALLOCATION"}],` +
+			`"notifUri":"http://af.example/new"}}}`, false, false, true, 200},
+		{"null", `{"ascReqData":{"evSubsc":null}}`, false, true, true, 200},
+		{"shared null", `{"ascReqData":{"evSubsc":null}}`, true, true, false, 200},
+		{
+			"rejected null", `{"ascReqData":{"evSubsc":null,"medComponents":{"1":{"medCompN":1,"afRoutReq":{}}}}}`,
+			false, false, false, 400,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			notifications := make(chan models.Pcf_SMPolCtrl_SmPolicyNotification, 2)
+			server := newAllocationTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				var notification models.Pcf_SMPolCtrl_SmPolicyNotification
+				require.NoError(t, json.NewDecoder(r.Body).Decode(&notification))
+				notifications <- notification
+				w.WriteHeader(http.StatusNoContent)
+			}))
+			p, session := newAniTestSession(t, netLocSuppFeat, netLocSuppFeat)
+			policy := session.SmPolicyData
+			policy.PolicyContext.NotificationUri = server.URL
+			policy.PolicyDecision.PccRules = map[string]*models.Pcf_SMPolCtrl_PccRule{"PccRuleId-1": {}}
+			policy.PolicyDecision.PolicyCtrlReqTriggers = []models.Pcf_SMPolCtrl_PolicyControlRequestTrigger{
+				models.Pcf_SMPolCtrl_PolicyControlRequestTrigger_SUCC_RES_ALLO,
+				models.Pcf_SMPolCtrl_PolicyControlRequestTrigger_SE_AMBR_CH,
+			}
+			policy.AddAccessNetworkInfoRequest(
+				[]models.Pcf_SMPolCtrl_RequestedRuleDataType{models.Pcf_SMPolCtrl_RequestedRuleDataType_MS_TIME_ZONE},
+				[]string{"PccRuleId-1"})
+			subscription := aniSubscription(models.Pcf_PolAuth_RequiredAccessInfo_UE_TIME_ZONE)
+			subscription.Events = append(subscription.Events, models.Pcf_PolAuth_AfEventSubscription{
+				Event: models.Pcf_PolAuth_AfEvent_SUCCESSFUL_RESOURCES_ALLOCATION,
+			})
+			session.AppSessionContext.AscReqData.EvSubsc = &subscription
+			session.EventUri = subscription.NotifUri
+			session.Events = map[models.Pcf_PolAuth_AfEvent]models.Pcf_PolAuth_AfNotifMethod{
+				models.Pcf_PolAuth_AfEvent_ANI_REPORT:                      models.Pcf_PolAuth_AfNotifMethod_ONE_TIME,
+				models.Pcf_PolAuth_AfEvent_SUCCESSFUL_RESOURCES_ALLOCATION: models.Pcf_PolAuth_AfNotifMethod_EVENT_DETECTION,
+			}
+			session.PccRuleIdMapToCompId = map[string]string{"PccRuleId-1": "1"}
+			var other *pcf_context.AppSessionData
+			if tc.shared {
+				other = addAniTestSession(t, session, aniTestAppSessionID+"-other", "PccRuleId-2")
+				other.Events = session.Events
+				other.AppSessionContext.AscReqData.EvSubsc = &subscription
+				other.EventUri = subscription.NotifUri
+			}
+			var patch models.Pcf_PolAuth_AppSessionContextUpdateDataPatch
+			require.NoError(t, json.Unmarshal([]byte(tc.body), &patch))
+			response := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(response)
+			c.Set(gin.BodyBytesKey, []byte(tc.body))
+			p.HandleModAppSessionContext(c, aniTestAppSessionID, *patch.AscReqData)
+			require.Equal(t, tc.status, response.Code, response.Body.String())
+			require.Len(t, policy.PolicyDecision.PccRules, 1, "unsubscribing must not delete media/PCC rules")
+			if tc.removed {
+				require.Nil(t, session.AppSessionContext.AscReqData.EvSubsc)
+				require.Empty(t, session.Events)
+				require.Empty(t, session.EventUri)
+			} else {
+				require.NotNil(t, session.AppSessionContext.AscReqData.EvSubsc)
+				require.Contains(t, session.Events, models.Pcf_PolAuth_AfEvent_SUCCESSFUL_RESOURCES_ALLOCATION)
+				if tc.name == "object" {
+					require.Equal(t, "http://af.example/new", session.EventUri)
+				} else {
+					require.Equal(t, aniTestAfURL, session.EventUri)
+				}
+			}
+			if tc.shared {
+				require.Contains(t, other.Events, models.Pcf_PolAuth_AfEvent_SUCCESSFUL_RESOURCES_ALLOCATION)
+				require.Contains(t, policy.PolicyDecision.PolicyCtrlReqTriggers,
+					models.Pcf_SMPolCtrl_PolicyControlRequestTrigger_SUCC_RES_ALLO)
+				require.NotEmpty(t, policy.PolicyDecision.LastReqRuleData, "other AF still waits for ANI")
+			}
+			if tc.notify {
+				select {
+				case notification := <-notifications:
+					decision := notification.SmPolicyDecision
+					require.Contains(t, decision.PolicyCtrlReqTriggers, models.Pcf_SMPolCtrl_PolicyControlRequestTrigger_SE_AMBR_CH)
+					if tc.removed {
+						require.NotContains(t, decision.PolicyCtrlReqTriggers,
+							models.Pcf_SMPolCtrl_PolicyControlRequestTrigger_SUCC_RES_ALLO)
+						require.NotContains(t, decision.PolicyCtrlReqTriggers,
+							models.Pcf_SMPolCtrl_PolicyControlRequestTrigger_AN_INFO)
+						require.Empty(t, decision.LastReqRuleData)
+					}
+				case <-time.After(3 * time.Second):
+					t.Fatal("missing N7 subscription update")
+				}
+			}
+		})
 	}
 }
