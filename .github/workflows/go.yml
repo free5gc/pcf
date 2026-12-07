@@ -19,8 +19,18 @@ jobs:
         options: >-
           --health-cmd "mongosh --quiet --eval 'db.adminCommand({ping:1}).ok'"
           --health-interval 5s --health-timeout 5s --health-retries 20
+      postgresql:
+        image: postgres:17
+        env:
+          POSTGRES_PASSWORD: test
+        ports:
+          - 127.0.0.1:5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s --health-timeout 5s --health-retries 20
     env:
       FREE5GC_TEST_MONGODB_URL: mongodb://127.0.0.1:27017
+      FREE5GC_TEST_POSTGRESQL_URL: postgresql://postgres:test@127.0.0.1:5432/postgres
     steps:
     - uses: actions/checkout@v6
 
@@ -33,8 +43,8 @@ jobs:
       shell: bash
       run: |
         go list -f '{{.ImportPath}} {{join .Imports " "}}' ./internal/... ./pkg/... |
-          awk '$1 !~ /\/internal\/db\/mongodb$/ &&
-               / (go\.mongodb\.org\/mongo-driver|github\.com\/free5gc\/util\/mongoapi)/ {
+          awk '$1 !~ /\/internal\/db\/(mongodb|postgresql)$/ &&
+               / (go\.mongodb\.org\/mongo-driver|github\.com\/free5gc\/util\/mongoapi|github\.com\/jackc\/pgx)/ {
                  print "Database driver imported by " $1; failed=1
                } END {exit failed}'
 

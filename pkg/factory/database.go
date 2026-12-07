@@ -7,9 +7,14 @@ import (
 )
 
 type DbConfig struct {
-	Type          string   `yaml:"type"`
-	Mongodb       *Mongodb `yaml:"mongodb,omitempty"`
-	EnsureIndexes bool     `yaml:"ensureIndexes,omitempty"`
+	Type          string            `yaml:"type"`
+	Mongodb       *Mongodb          `yaml:"mongodb,omitempty"`
+	Postgresql    *PostgresqlConfig `yaml:"postgresql,omitempty"`
+	EnsureIndexes bool              `yaml:"ensureIndexes,omitempty"`
+}
+
+type PostgresqlConfig struct {
+	URL string `yaml:"url"`
 }
 
 func (c *Configuration) DatabaseConfig() (*DbConfig, error) {
@@ -25,6 +30,10 @@ func (c *Configuration) DatabaseConfig() (*DbConfig, error) {
 		if config.Mongodb == nil || strings.TrimSpace(config.Mongodb.Name) == "" ||
 			!validDBURL(config.Mongodb.Url, "mongodb", "mongodb+srv") {
 			return nil, fmt.Errorf("configuration.db.mongodb requires a name and MongoDB URL")
+		}
+	case "postgresql":
+		if config.Postgresql == nil || !validDBURL(config.Postgresql.URL, "postgresql", "postgres") {
+			return nil, fmt.Errorf("configuration.db.postgresql requires a PostgreSQL URL")
 		}
 	default:
 		return nil, fmt.Errorf("unsupported configuration.db.type %q", config.Type)
