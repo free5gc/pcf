@@ -54,6 +54,15 @@ func (s *store) GetChargingData(ctx context.Context, key db.ChargingDataKey) (db
 	return doc, err
 }
 
+const chargingCopyFilter = "lower(doc->>'ueId') = lower($1) AND doc->'ratingGroup' = to_jsonb($2::integer)"
+
+func (s *store) HasChargingCopy(ctx context.Context, ueID string, ratingGroup int32) (bool, error) {
+	var inUse bool
+	err := s.pool.QueryRow(ctx, "SELECT EXISTS(SELECT 1 FROM policy_ues_charging_data WHERE "+
+		chargingCopyFilter+")", ueID, ratingGroup).Scan(&inUse)
+	return inUse, err
+}
+
 func (s *store) InsertChargingCopy(
 	ctx context.Context, ueID string, ratingGroup int32, template db.Document,
 ) (db.ChargingCopy, error) {
@@ -75,10 +84,10 @@ func (s *store) InsertChargingCopy(
 			return err
 		}
 		result, err := tx.Exec(ctx, `INSERT INTO policy_ues_charging_data (id, doc)
-            OVERRIDING SYSTEM VALUE SELECT $1, $2::jsonb WHERE NOT EXISTS (
+            OVERRIDING SYSTEM VALUE SELECT $3, $4::jsonb WHERE NOT EXISTS (
                 SELECT 1 FROM policy_ues_charging_data
-                WHERE lower(doc->>'ueId') = lower($3) AND doc->'ratingGroup' = to_jsonb($4::integer))`,
-			id, doc, ueID, ratingGroup)
+                WHERE `+chargingCopyFilter+`)`,
+			ueID, ratingGroup, id, doc)
 		if err == nil && result.RowsAffected() == 0 {
 			return fmt.Errorf("charging data already exists for rating group %d", ratingGroup)
 		}

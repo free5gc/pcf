@@ -8,6 +8,7 @@ import (
 
 	"github.com/stretchr/testify/require"
 
+	"github.com/free5gc/openapi/models"
 	nfcontext "github.com/free5gc/pcf/internal/context"
 	"github.com/free5gc/pcf/internal/sbi/processor"
 	"github.com/free5gc/pcf/pkg/factory"
@@ -90,6 +91,51 @@ func TestUdrPolicyDataChangeNotifyPayload(t *testing.T) {
 			server.router.ServeHTTP(response, req)
 
 			require.Equal(t, tc.want, response.Code, response.Body.String())
+		})
+	}
+}
+
+// Exercise the HTTP boundary: processor-only tests cannot catch a missing ascReqData wrapper.
+func TestAppSessionPatchEnvelope(t *testing.T) {
+	app := &callbackOAuthApp{
+		cfg: &factory.Config{Configuration: &factory.Configuration{
+			Sbi: &factory.Sbi{BindingIPv4: "127.0.0.1", Port: 0},
+		}},
+		ctx: &nfcontext.PCFContext{},
+	}
+	session := &nfcontext.AppSessionData{
+		AppSessionContext: &models.Pcf_PolAuth_AppSessionContext{
+			AscReqData: &models.Pcf_PolAuth_AppSessionContextReqData{
+				EvSubsc: &models.Pcf_PolAuth_EventsSubscReqData{
+					NotifUri: "http://af.example.test/callback",
+				},
+			},
+			AscRespData: &models.Pcf_PolAuth_AppSessionContextRespData{},
+		},
+		SmPolicyData: &nfcontext.UeSmPolicyData{
+			PolicyDecision: &models.Pcf_SMPolCtrl_SmPolicyDecision{},
+		},
+	}
+	app.ctx.AppSessionPool.Store("test-session", session)
+	server, err := NewServer(app, "")
+	require.NoError(t, err)
+	for _, tc := range []struct {
+		name, body string
+		want       int
+	}{
+		{"media validation", `{"ascReqData":{"medComponents":{"1":{"medCompN":1,"afRoutReq":{}}}}}`, 400},
+		{"wrong nested type", `{"ascReqData":"invalid"}`, 400},
+		{"empty patch", `{}`, 200},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req := httptest.NewRequestWithContext(t.Context(), http.MethodPatch,
+				factory.PcfPolicyAuthResUriPrefix+"/app-sessions/test-session", strings.NewReader(tc.body))
+			req.Header.Set("Content-Type", "application/merge-patch+json")
+			response := httptest.NewRecorder()
+			server.router.ServeHTTP(response, req)
+			require.Equal(t, tc.want, response.Code, response.Body.String())
+			require.NotNil(t, session.AppSessionContext.AscReqData.EvSubsc)
+			require.Equal(t, "http://af.example.test/callback", session.AppSessionContext.AscReqData.EvSubsc.NotifUri)
 		})
 	}
 }

@@ -256,7 +256,7 @@ func (s *Server) HTTPGetAppSession(c *gin.Context) {
 
 // HTTPModAppSession - Modifies an existing Individual Application Session Context
 func (s *Server) HTTPModAppSession(c *gin.Context) {
-	var appSessionContextUpdateData models.Pcf_PolAuth_AppSessionContextUpdateData
+	var patch models.Pcf_PolAuth_AppSessionContextUpdateDataPatch
 
 	requestBody, err := c.GetRawData()
 	if err != nil {
@@ -272,7 +272,7 @@ func (s *Server) HTTPModAppSession(c *gin.Context) {
 		return
 	}
 
-	err = openapi.Deserialize(&appSessionContextUpdateData, requestBody, "application/json")
+	err = openapi.Deserialize(&patch, requestBody, "application/json")
 	if err != nil {
 		problemDetail := "[Request Body] " + err.Error()
 		rsp := models.ProblemDetails{
@@ -297,5 +297,10 @@ func (s *Server) HTTPModAppSession(c *gin.Context) {
 		return
 	}
 
-	s.Processor().HandleModAppSessionContext(c, appSessionId, appSessionContextUpdateData)
+	// An absent ascReqData is an empty patch; it must not remove event subscriptions.
+	if patch.AscReqData == nil {
+		s.Processor().HandleGetAppSessionContext(c, appSessionId)
+		return
+	}
+	s.Processor().HandleModAppSessionContext(c, appSessionId, *patch.AscReqData)
 }

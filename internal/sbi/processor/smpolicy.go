@@ -251,7 +251,7 @@ func (p *Processor) HandleCreateSmPolicyRequest(
 		return
 	}
 	if chargingInterface != nil {
-		rg, err1 := creation.allocateRatingGroup()
+		rg, err1 := creation.allocateRatingGroup(c.Request.Context())
 		if err1 != nil {
 			logger.SmPolicyLog.Error("rating group allocate error")
 			problemDetails := util.GetProblemDetail("rating group allocate error", util.INSUFFICIENT_RESOURCES)
@@ -283,6 +283,14 @@ func (p *Processor) HandleCreateSmPolicyRequest(
 
 	logger.SmPolicyLog.Traceln("FlowRules for ueId:", ue.Supi, "snssai:", util.SnssaiModelsToHex(*request.SliceInfo))
 	for i, flowRule := range flowRulesInterface {
+		direction, directionErr := util.ConfiguredFlowDirection(flowRule["flowDirection"])
+		if directionErr != nil {
+			detail := fmt.Sprintf("flow rule %d: %v", i, directionErr)
+			problemDetail := util.GetProblemDetail(detail, util.ERROR_INITIAL_PARAMETERS)
+			c.Set(sbi.IN_PB_DETAILS_CTX_STR, problemDetail.Cause)
+			c.JSON(int(problemDetail.Status), problemDetail)
+			return
+		}
 		logger.SmPolicyLog.Tracef("flowRule %d: %s\n", i, util.MarshToJsonString(flowRule))
 		precedence := int32(flowRule["precedence"].(float64))
 		if val, ok := flowRule["filter"].(string); ok {
@@ -324,7 +332,7 @@ func (p *Processor) HandleCreateSmPolicyRequest(
 			pccRule := util.CreatePccRule(smPolicyData.PccRuleIdGenerator, precedence, []models.Pcf_SMPolCtrl_FlowInformation{
 				{
 					FlowDescription: FlowDescriptionStr,
-					FlowDirection:   models.Pcf_SMPolCtrl_FlowDirectionRm_BIDIRECTIONAL,
+					FlowDirection:   direction,
 				},
 			}, "")
 
@@ -337,7 +345,7 @@ func (p *Processor) HandleCreateSmPolicyRequest(
 			if chargingInterface == nil {
 				util.SetPccRuleRelatedData(&decision, pccRule, nil, nil, nil, nil)
 			} else {
-				rg, err1 := creation.allocateRatingGroup()
+				rg, err1 := creation.allocateRatingGroup(c.Request.Context())
 				if err1 != nil {
 					logger.SmPolicyLog.Error("rating group allocate error")
 					problemDetails := util.GetProblemDetail("rating group allocate error", util.INSUFFICIENT_RESOURCES)
@@ -428,7 +436,7 @@ func (p *Processor) HandleCreateSmPolicyRequest(
 					return
 				}
 				if chargingInterface != nil {
-					rg, err1 := creation.allocateRatingGroup()
+					rg, err1 := creation.allocateRatingGroup(c.Request.Context())
 					if err1 != nil {
 						logger.SmPolicyLog.Error("rating group allocate error")
 						problemDetails := util.GetProblemDetail("rating group allocate error", util.INSUFFICIENT_RESOURCES)
@@ -623,6 +631,11 @@ func (p *Processor) HandleUpdateSmPolicyContextRequest(
 	smPolicyDecision := smPolicy.PolicyDecision
 	smPolicyContext := smPolicy.PolicyContext
 	errCause := ""
+	// The response carries only the policies updated by this request (subclause 4.2.4.2 in TS29512)
+	decisionBefore, snapshotErr := snapshotSmPolicyDecision(smPolicyDecision)
+	if snapshotErr != nil {
+		logger.SmPolicyLog.Warnf("SM policy decision snapshot failed, the whole decision is returned: %v", snapshotErr)
+	}
 
 	// For App Session Notification
 	afEventsNotification := models.Pcf_PolAuth_EventsNotification{}
@@ -1006,6 +1019,14 @@ func (p *Processor) HandleUpdateSmPolicyContextRequest(
 	}
 
 	logger.SmPolicyLog.Tracef("SMPolicy smPolicyID[%s] Update", smPolicyId)
+	if snapshotErr == nil {
+		updated, err := updatedSmPolicyDecision(decisionBefore, smPolicyDecision)
+		if err == nil {
+			c.Data(http.StatusOK, "application/json", updated)
+			return
+		}
+		logger.SmPolicyLog.Warnf("SM policy decision update failed, the whole decision is returned: %v", err)
+	}
 	c.JSON(http.StatusOK, smPolicyDecision)
 }
 

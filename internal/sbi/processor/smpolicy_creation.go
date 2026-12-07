@@ -2,6 +2,7 @@ package processor
 
 import (
 	"context"
+	"fmt"
 
 	pcf_context "github.com/free5gc/pcf/internal/context"
 	"github.com/free5gc/pcf/internal/db"
@@ -35,12 +36,45 @@ func newSmPolicyCreation(store db.PcfDbOperation, ue *pcf_context.UeContext, pol
 	}
 }
 
-func (creation *smPolicyCreation) allocateRatingGroup() (int64, error) {
-	id, err := creation.generator.Allocate()
+func (creation *smPolicyCreation) allocateRatingGroup(ctx context.Context) (int64, error) {
+	id, err := allocateUnusedRatingGroup(ctx, creation.store, creation.generator, creation.ue.Supi)
 	if err == nil {
 		creation.allocated = append(creation.allocated, id)
 	}
 	return id, err
+}
+
+const maxRatingGroupProbes = 1024
+
+// allocateUnusedRatingGroup allocates a rating group that has no session
+// charging copy for supi in the database.
+//
+// The generator lives in memory and restarts from its minimum value, while
+// session charging copies persist: they are kept on subscriber deletion, and a
+// core network stopped without releasing its sessions leaves them behind. CHF
+// looks a copy up by ueId and ratingGroup, so reusing such a group would make
+// the new copy collide with the old one. A group found in use stays allocated,
+// so this PCF never offers it again.
+//
+// A failed lookup does not block allocation: the insert that follows checks
+// for an existing copy again and reports the collision.
+func allocateUnusedRatingGroup(ctx context.Context, store db.PcfDbOperation, generator *idgenerator.IDGenerator, supi string) (int64, error) {
+	for range maxRatingGroupProbes {
+		id, err := generator.Allocate()
+		if err != nil {
+			return 0, err
+		}
+		inUse, err := store.HasChargingCopy(ctx, supi, int32(id))
+		if err != nil {
+			logger.SmPolicyLog.Warnf("Check charging data of rating group %d for %s: %v", id, supi, err)
+			return id, nil
+		}
+		if !inUse {
+			return id, nil
+		}
+		logger.SmPolicyLog.Infof("Skip rating group %d: %s already has charging data for it", id, supi)
+	}
+	return 0, fmt.Errorf("no unused rating group for %s after %d attempts", supi, maxRatingGroupProbes)
 }
 
 func (creation *smPolicyCreation) putChargingData(data map[string]interface{}, ratingGroup int32) error {

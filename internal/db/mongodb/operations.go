@@ -81,23 +81,30 @@ func (s *store) GetChargingData(ctx context.Context, key db.ChargingDataKey) (db
 	return readDocument(s.database.Collection(chargingCollection).FindOne(ctx, filter, opts))
 }
 
+func (s *store) HasChargingCopy(ctx context.Context, ueID string, ratingGroup int32) (bool, error) {
+	filter := bson.M{"ueId": ueID, "ratingGroup": ratingGroup}
+	err := s.database.Collection(chargingCollection).FindOne(ctx, filter, options.FindOne().SetCollation(ignoreCase)).Err()
+	if errors.Is(err, mongo.ErrNoDocuments) {
+		return false, nil
+	}
+	return err == nil, err
+}
+
 func (s *store) InsertChargingCopy(
 	ctx context.Context, ueID string, ratingGroup int32, template db.Document,
 ) (db.ChargingCopy, error) {
 	id := primitive.NewObjectID()
 	handle := db.ChargingCopy{ID: id.Hex(), UeID: ueID, RatingGroup: ratingGroup}
-	collection := s.database.Collection(chargingCollection)
-	filter := bson.M{"ueId": ueID, "ratingGroup": ratingGroup}
-	err := collection.FindOne(ctx, filter, options.FindOne().SetCollation(ignoreCase)).Err()
-	if err == nil {
-		return handle, fmt.Errorf("charging data already exists for rating group %d", ratingGroup)
-	}
-	if !errors.Is(err, mongo.ErrNoDocuments) {
+	inUse, err := s.HasChargingCopy(ctx, ueID, ratingGroup)
+	if err != nil {
 		return handle, err
+	}
+	if inUse {
+		return handle, fmt.Errorf("charging data already exists for rating group %d", ratingGroup)
 	}
 	doc := maps.Clone(template)
 	doc["_id"], doc["ueId"], doc["ratingGroup"] = id, ueID, ratingGroup
-	_, err = collection.InsertOne(ctx, doc)
+	_, err = s.database.Collection(chargingCollection).InsertOne(ctx, doc)
 	return handle, err
 }
 

@@ -29,6 +29,7 @@ type PcfDbOperation interface {
 	ListQosFlows(ctx context.Context, ueID string, snssai models.Snssai, dnn string) ([]Document, error)
 	ListFlowRules(ctx context.Context, ueID string, snssai models.Snssai, dnn string) ([]Document, error)
 	GetChargingData(ctx context.Context, key ChargingDataKey) (Document, error)
+	HasChargingCopy(ctx context.Context, ueID string, ratingGroup int32) (bool, error)
 	InsertChargingCopy(ctx context.Context, ueID string, ratingGroup int32, template Document) (ChargingCopy, error)
 	DeleteChargingCopy(ctx context.Context, handle ChargingCopy) error
 	DeleteChargingDataByRatingGroup(ctx context.Context, ueID string, ratingGroup int32) error
