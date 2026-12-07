@@ -18,11 +18,17 @@ import (
 	"github.com/free5gc/openapi"
 	"github.com/free5gc/openapi/models"
 	pcf_context "github.com/free5gc/pcf/internal/context"
+	"github.com/free5gc/pcf/internal/db/mongodb"
 	"github.com/free5gc/pcf/internal/sbi/consumer"
 	"github.com/free5gc/pcf/internal/util"
 	"github.com/free5gc/pcf/pkg/factory"
 	"github.com/free5gc/util/idgenerator"
-	"github.com/free5gc/util/mongoapi"
+)
+
+const (
+	flowRuleDataColl = "policyData.ues.flowRule"
+	qosFlowDataColl  = "policyData.ues.qosFlow"
+	chargingDataColl = "policyData.ues.chargingData"
 )
 
 type allocationTestPCF struct {
@@ -36,25 +42,16 @@ func (a *allocationTestPCF) Config() *factory.Config          { return factory.P
 func (a *allocationTestPCF) CancelContext() context.Context   { return context.Background() }
 func (a *allocationTestPCF) Consumer() *consumer.Consumer     { return a.consumer }
 
-// Use the driver's mock wire protocol, exercising the real mongoapi calls
+// Use the driver's mock wire protocol, exercising the MongoDB adapter
 // without requiring a running MongoDB, NRF, UDR, SMF, or UE.
 func allocationTestProcessor(t *testing.T, mt *mtest.T, maxID int64, influences int) (
 	*Processor, *pcf_context.UeContext, models.Pcf_SMPolCtrl_SmPolicyContextData,
 ) {
 	t.Helper()
 	gin.SetMode(gin.TestMode)
-	oldClient := mongoapi.Client
-	mongoapi.Client = nil
-	if err := mongoapi.SetMongoDB("pcf_allocation_test", "mongodb://127.0.0.1:1"); err != nil {
-		t.Fatal(err)
-	}
-	if err := mongoapi.Client.Disconnect(context.Background()); err != nil {
-		t.Fatal(err)
-	}
-	mongoapi.Client = mt.Client
 	oldConfig := factory.PcfConfig
 	factory.PcfConfig = &factory.Config{Configuration: &factory.Configuration{}}
-	t.Cleanup(func() { mongoapi.Client = oldClient; factory.PcfConfig = oldConfig })
+	t.Cleanup(func() { factory.PcfConfig = oldConfig })
 
 	server := newAllocationTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
@@ -122,7 +119,7 @@ func allocationTestProcessor(t *testing.T, mt *mtest.T, maxID int64, influences 
 	if err != nil {
 		t.Fatal(err)
 	}
-	return &Processor{PCF: app}, ue, request
+	return &Processor{store: mongodb.NewStore(mt.Client.Database("pcf_allocation_test")), PCF: app}, ue, request
 }
 
 func mockFind(coll string, docs ...bson.D) bson.D {
@@ -230,6 +227,7 @@ func TestCreateSmPolicyAllocationFailures(t *testing.T) {
 			}
 			response := httptest.NewRecorder()
 			c, _ := gin.CreateTestContext(response)
+			c.Request = httptest.NewRequestWithContext(mt.Context(), http.MethodPost, "/", nil)
 			p.HandleCreateSmPolicyRequest(c, request)
 			policyID := ue.Supi + "-2"
 			if tc.wantSuccess {
@@ -331,6 +329,7 @@ func TestFailedCreatePreservesReplacedPolicy(t *testing.T) {
 			}
 			response := httptest.NewRecorder()
 			c, _ := gin.CreateTestContext(response)
+			c.Request = httptest.NewRequestWithContext(mt.Context(), http.MethodPost, "/", nil)
 			p.HandleCreateSmPolicyRequest(c, request)
 			assertProblem(mt.T, response, http.StatusInternalServerError, util.INSUFFICIENT_RESOURCES)
 			if ue.SmPolicyData[policyID] != previous ||
@@ -393,6 +392,7 @@ func TestSuccessfulCreateReleasesReplacedPolicyGroups(t *testing.T) {
 
 			response := httptest.NewRecorder()
 			c, _ := gin.CreateTestContext(response)
+			c.Request = httptest.NewRequestWithContext(mt.Context(), http.MethodPost, "/", nil)
 			p.HandleCreateSmPolicyRequest(c, request)
 			if response.Code != http.StatusCreated || response.Header().Get("Location") == "" {
 				mt.Fatalf("replacement failed: HTTP %d %s", response.Code, response.Body.String())
@@ -525,6 +525,7 @@ func TestCreateSmPolicyFlowChargingTemplate(t *testing.T) {
 
 			response := httptest.NewRecorder()
 			c, _ := gin.CreateTestContext(response)
+			c.Request = httptest.NewRequestWithContext(mt.Context(), http.MethodPost, "/", nil)
 			p.HandleCreateSmPolicyRequest(c, request)
 			if response.Code != tc.wantStatus {
 				mt.Fatalf("unexpected response: HTTP %d, body %s", response.Code, response.Body.String())
@@ -646,6 +647,7 @@ func TestCreateSmPolicyChargingWriteFailureRollsBack(t *testing.T) {
 
 			response := httptest.NewRecorder()
 			c, _ := gin.CreateTestContext(response)
+			c.Request = httptest.NewRequestWithContext(mt.Context(), http.MethodPost, "/", nil)
 			p.HandleCreateSmPolicyRequest(c, request)
 			assertProblem(mt.T, response, http.StatusInternalServerError, "SYSTEM_FAILURE")
 			if response.Header().Get("Location") != "" ||
@@ -749,6 +751,7 @@ func TestCreateSmPolicySkipsRatingGroupsWithChargingData(t *testing.T) {
 
 			response := httptest.NewRecorder()
 			c, _ := gin.CreateTestContext(response)
+			c.Request = httptest.NewRequestWithContext(mt.Context(), http.MethodPost, "/", nil)
 			p.HandleCreateSmPolicyRequest(c, request)
 			if response.Code != http.StatusCreated {
 				mt.Fatalf("create failed: HTTP %d, body %s", response.Code, response.Body.String())
