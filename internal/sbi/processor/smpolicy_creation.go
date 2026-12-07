@@ -58,7 +58,9 @@ const maxRatingGroupProbes = 1024
 //
 // A failed lookup does not block allocation: the insert that follows checks
 // for an existing copy again and reports the collision.
-func allocateUnusedRatingGroup(ctx context.Context, store db.PcfDbOperation, generator *idgenerator.IDGenerator, supi string) (int64, error) {
+func allocateUnusedRatingGroup(
+	ctx context.Context, store db.PcfDbOperation, generator *idgenerator.IDGenerator, supi string,
+) (int64, error) {
 	for range maxRatingGroupProbes {
 		id, err := generator.Allocate()
 		if err != nil {
