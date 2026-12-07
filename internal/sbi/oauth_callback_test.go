@@ -55,6 +55,56 @@ func TestCallbackOAuthRoute(t *testing.T) {
 	require.Equal(t, http.StatusUnauthorized, response.Code)
 }
 
+// Exercise raw JSON through the router: a generated pointer alone loses null presence.
+func TestAppSessionPatchEventSubscriptionNull(t *testing.T) {
+	for _, tc := range []struct {
+		name, body string
+		removed    bool
+	}{
+		{"omitted", `{"ascReqData":{}}`, false},
+		{"explicit null", `{"ascReqData":{"evSubsc": null}}`, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			app := &callbackOAuthApp{
+				cfg: &factory.Config{Configuration: &factory.Configuration{
+					Sbi: &factory.Sbi{BindingIPv4: "127.0.0.1", Port: 0},
+				}},
+				ctx: &nfcontext.PCFContext{},
+			}
+			subscription := &models.Pcf_PolAuth_EventsSubscReqData{NotifUri: "http://af.example/callback"}
+			session := &nfcontext.AppSessionData{
+				AppSessionContext: &models.Pcf_PolAuth_AppSessionContext{
+					AscReqData:  &models.Pcf_PolAuth_AppSessionContextReqData{EvSubsc: subscription},
+					AscRespData: &models.Pcf_PolAuth_AppSessionContextRespData{},
+				},
+				Events: map[models.Pcf_PolAuth_AfEvent]models.Pcf_PolAuth_AfNotifMethod{
+					models.Pcf_PolAuth_AfEvent_SUCCESSFUL_RESOURCES_ALLOCATION: "",
+				},
+				EventUri:     subscription.NotifUri,
+				SmPolicyData: &nfcontext.UeSmPolicyData{PolicyDecision: &models.Pcf_SMPolCtrl_SmPolicyDecision{}},
+			}
+			app.ctx.AppSessionPool.Store("test-session", session)
+			server, err := NewServer(app, "")
+			require.NoError(t, err)
+			req := httptest.NewRequestWithContext(t.Context(), http.MethodPatch,
+				factory.PcfPolicyAuthResUriPrefix+"/app-sessions/test-session", strings.NewReader(tc.body))
+			req.Header.Set("Content-Type", "application/merge-patch+json")
+			response := httptest.NewRecorder()
+			server.router.ServeHTTP(response, req)
+			require.Equal(t, http.StatusOK, response.Code, response.Body.String())
+			if tc.removed {
+				require.Nil(t, session.AppSessionContext.AscReqData.EvSubsc)
+				require.Empty(t, session.Events)
+				require.Empty(t, session.EventUri)
+			} else {
+				require.Same(t, subscription, session.AppSessionContext.AscReqData.EvSubsc)
+				require.Contains(t, session.Events, models.Pcf_PolAuth_AfEvent_SUCCESSFUL_RESOURCES_ALLOCATION)
+				require.Equal(t, subscription.NotifUri, session.EventUri)
+			}
+		})
+	}
+}
+
 func TestUdrPolicyDataChangeNotifyPayload(t *testing.T) {
 	app := &callbackOAuthApp{
 		cfg: &factory.Config{Configuration: &factory.Configuration{
