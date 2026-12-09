@@ -23,7 +23,7 @@ func testProfile(id string, priority int32, ip, apiPrefix string) models.Nrf_NFD
 	}
 }
 
-// An NF of free5GC v4.3.0 (util v1.4.6) registers a full URL as apiPrefix
+// An NF of free5GC v4.3.0 (NF v1.4.6, util v1.4.0) registers a full URL as apiPrefix
 // together with valid ipEndPoints. Such a service is skipped, also when it has
 // the higher priority.
 func TestSearchNFServiceUriSkipsAbsoluteAPIPrefix(t *testing.T) {
