@@ -10,6 +10,7 @@ import (
 	"github.com/pkg/errors"
 
 	"github.com/free5gc/openapi/models"
+	"github.com/free5gc/openapi/testutil"
 )
 
 const (
@@ -32,6 +33,8 @@ func (m *mockPCFContext) AuthorizationCheck(token string, serviceName models.Nrf
 }
 
 func TestRouterAuthorizationCheck_Check(t *testing.T) {
+	fixture := testutil.NewTLS(t)
+	fixture.Configure(t, "https://nrf.example")
 	// Mock gin.Context
 	w := httptest.NewRecorder()
 	c, _ := gin.CreateTestContext(w)
@@ -85,10 +88,25 @@ func TestRouterAuthorizationCheck_Check(t *testing.T) {
 			c.Request.Header.Set("Authorization", tt.args.token)
 
 			rac := NewRouterAuthorizationCheck("testService")
+			c.Request.TLS = fixture.ConnectionState()
 			rac.Check(c, newMockPCFContext())
 			if w.Code != tt.want.statusCode {
 				t.Errorf("StatusCode should be %d, but got %d", tt.want.statusCode, w.Code)
 			}
 		})
+	}
+}
+
+func (m *mockPCFContext) OAuth2Enabled() bool { return true }
+
+func TestOAuthRejectsMissingTLS(t *testing.T) {
+	w := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(w)
+	c.Request = httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/", nil)
+	c.Request.Header.Set("Authorization", Valid)
+	rac := NewRouterAuthorizationCheck(models.Nrf_NFMgmt_ServiceName("testService"))
+	rac.Check(c, newMockPCFContext())
+	if w.Code != http.StatusUnauthorized {
+		t.Fatalf("request without TLS reached protected route: %d", w.Code)
 	}
 }
