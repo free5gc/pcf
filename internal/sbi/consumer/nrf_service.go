@@ -267,6 +267,11 @@ func (s *nnrfService) processRegisterResponse(
 		}
 	}
 	if applyOAuth2 {
+		if oauth2 {
+			if err := openapi.ValidateOAuthTLS(string(pcfContext.UriScheme), pcfContext.NrfUri); err != nil {
+				return err
+			}
+		}
 		return pcfContext.SetOAuth2Required(oauth2)
 	} else if oauth2 != pcfContext.OAuth2Required {
 		logger.ConsumerLog.Warnf("NRF OAuth2 setting changed to %v, restart PCF to apply it", oauth2)
