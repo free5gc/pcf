@@ -2,6 +2,7 @@ package processor
 
 import (
 	"fmt"
+	"hash/crc32"
 	"net/http"
 
 	"github.com/gin-gonic/gin"
@@ -55,6 +56,12 @@ func (p *Processor) HandleUpdateBDTPolicyContextProcedure(
 	// check bdtPolicyID from pcfUeContext
 	pcfSelf := p.Context()
 
+	// Serialize PATCH from snapshot load through publication, without blocking GET.
+	// Fixed stripes bound lock storage even for unknown policy IDs.
+	lock := &pcfSelf.BdtWriteLocks[crc32.ChecksumIEEE([]byte(bdtPolicyID))%uint32(len(pcfSelf.BdtWriteLocks))]
+	lock.Lock()
+	defer lock.Unlock()
+
 	var bdtPolicy *models.Pcf_BDTPolCtrl_BdtPolicy
 	if value, ok := pcfSelf.BdtPolicyPool.Load(bdtPolicyID); ok {
 		bdtPolicy = value.(*models.Pcf_BDTPolCtrl_BdtPolicy)
@@ -69,7 +76,10 @@ func (p *Processor) HandleUpdateBDTPolicyContextProcedure(
 
 	for _, policy := range bdtPolicy.BdtPolData.TransfPolicies {
 		if policy.TransPolicyId == bdtPolicyDataPatch.SelTransPolicyId {
-			polData := bdtPolicy.BdtPolData
+			// Copy both pointer levels. The request and transfer list remain read-only.
+			updated := *bdtPolicy
+			polData := *bdtPolicy.BdtPolData
+			updated.BdtPolData = &polData
 			polReq := bdtPolicy.BdtReqData
 			polData.SelTransPolicyId = bdtPolicyDataPatch.SelTransPolicyId
 			bdtData := models.Udr_DR_BdtData{
@@ -106,9 +116,10 @@ func (p *Processor) HandleUpdateBDTPolicyContextProcedure(
 				return
 			}
 
+			pcfSelf.BdtPolicyPool.Store(bdtPolicyID, &updated)
 			logger.BdtPolicyLog.Tracef("bdtPolicyID[%s] has Updated with SelTransPolicyId[%d]",
 				bdtPolicyID, bdtPolicyDataPatch.SelTransPolicyId)
-			c.JSON(http.StatusOK, bdtPolicy)
+			c.JSON(http.StatusOK, &updated)
 			return
 		}
 	}
@@ -158,7 +169,7 @@ func (p *Processor) HandleCreateBDTPolicyContextRequest(
 		c.JSON(int(problemDetails.Status), problemDetails)
 		return
 	}
-	pcfSelf.DefaultUdrURI = udrUri
+	pcfSelf.SetDefaultUdrURI(udrUri)
 
 	// Query BDT DATA array from UDR
 	req := DR.ReadBdtDataRequest{}
@@ -195,13 +206,13 @@ func (p *Processor) HandleCreateBDTPolicyContextRequest(
 	if bdtData != nil {
 		// found
 		// modify policy according to new request
-		bdtData.TransPolicy.RecTimeInt = requestMsg.DesTimeInt
+		bdtData.TransPolicy.RecTimeInt = copiedBdtReqData.DesTimeInt
 	} else {
 		// use default bdt policy, TODO: decide bdt transfer data policy
 		bdtData = &models.Udr_DR_BdtData{
 			AspId:       requestMsg.AspId,
 			BdtRefId:    uuid.New().String(),
-			TransPolicy: getDefaultTransferPolicy(1, *requestMsg.DesTimeInt),
+			TransPolicy: getDefaultTransferPolicy(1, *copiedBdtReqData.DesTimeInt),
 		}
 	}
 	if requestMsg.NwAreaInfo != nil {
@@ -212,7 +223,7 @@ func (p *Processor) HandleCreateBDTPolicyContextRequest(
 	bdtPolicyData.BdtRefId = bdtData.BdtRefId
 	bdtPolicyData.TransfPolicies = append(bdtPolicyData.TransfPolicies, *bdtData.TransPolicy)
 	response.BdtPolData = &bdtPolicyData
-	bdtPolicyID, err := pcfSelf.AllocBdtPolicyID()
+	bdtPolicyID, allocID, err := pcfSelf.AllocBdtPolicyID()
 	if err != nil {
 		problemDetails = &models.ProblemDetails{
 			Status: http.StatusServiceUnavailable,
@@ -224,10 +235,11 @@ func (p *Processor) HandleCreateBDTPolicyContextRequest(
 		return
 	}
 
-	pcfSelf.BdtPolicyPool.Store(bdtPolicyID, response)
-
 	// Update UDR BDT Data(PUT)
 	problemDetails, err = p.Consumer().CreateBdtData(udrUri, bdtData)
+	if err != nil || problemDetails != nil {
+		pcfSelf.BdtPolicyIDGenerator.FreeID(allocID)
+	}
 	if err != nil {
 		logger.BdtPolicyLog.Warnf("UDR Put BdtDate error[%s]", err.Error())
 		c.Set(sbi.IN_PB_DETAILS_CTX_STR, "UDR Put BdtDate error")
@@ -240,6 +252,7 @@ func (p *Processor) HandleCreateBDTPolicyContextRequest(
 		return
 	}
 
+	pcfSelf.BdtPolicyPool.Store(bdtPolicyID, response)
 	locationHeader := util.GetResourceUri(models.Nrf_NFMgmt_ServiceName_NPCF_BDTPOLICYCONTROL, bdtPolicyID)
 	logger.BdtPolicyLog.Tracef("BDT Policy Id[%s] Create", bdtPolicyID)
 
