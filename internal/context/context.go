@@ -41,7 +41,8 @@ type PCFContext struct {
 	// UePool          map[string]*UeContext
 	UePool sync.Map
 	// Bdt Policy related
-	BdtPolicyPool        sync.Map
+	BdtPolicyPool        sync.Map // immutable policy snapshots
+	BdtWriteLocks        [64]sync.Mutex
 	BdtPolicyIDGenerator *idgenerator.IDGenerator
 	// App Session related
 	AppSessionPool sync.Map
@@ -245,16 +246,14 @@ func NewUeContext(Supi string) (*UeContext, error) {
 	}
 }
 
-// Return Bdt Policy Id with format "BdtPolicyId-%d" which be allocated
-func (c *PCFContext) AllocBdtPolicyID() (bdtPolicyID string, err error) {
-	var allocID int64
+// AllocBdtPolicyID returns the policy ID and the reservation to free if creation fails.
+func (c *PCFContext) AllocBdtPolicyID() (bdtPolicyID string, allocID int64, err error) {
 	if allocID, err = c.BdtPolicyIDGenerator.Allocate(); err != nil {
 		logger.CtxLog.Warnf("Allocate pathID error: %+v", err)
-		return "", err
+		return "", 0, err
 	}
 
-	bdtPolicyID = fmt.Sprintf("BdtPolicyId-%d", allocID)
-	return bdtPolicyID, nil
+	return fmt.Sprintf("BdtPolicyId-%d", allocID), allocID, nil
 }
 
 // Find PcfUe which the policyId belongs to
