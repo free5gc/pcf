@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"net/http"
 	"strconv"
 	"strings"
@@ -12,6 +13,7 @@ import (
 
 	"github.com/cydev/zero"
 	"github.com/gin-gonic/gin"
+	"github.com/mohae/deepcopy"
 
 	"github.com/free5gc/openapi"
 	"github.com/free5gc/openapi/models"
@@ -294,6 +296,8 @@ func (p *Processor) postAppSessCtxProcedure(appSessCtx *models.Pcf_PolAuth_AppSe
 	ue := smPolicy.PcfUe
 	updateSMpolicy := false
 
+	smPolicy.ReportsMu.Lock()
+	defer smPolicy.ReportsMu.Unlock()
 	// Roll back the rules installed below if the request is rejected before the app session owns them.
 	policyAuthSnap := snapshotPolicyAuth(smPolicy)
 	var createdRuleIds []string
@@ -489,11 +493,12 @@ func (p *Processor) postAppSessCtxProcedure(appSessCtx *models.Pcf_PolAuth_AppSe
 		} else {
 			umData = tempUmData
 		}
-		if err := handleSponsoredConnectivityInformation(smPolicy, relatedPccRuleIds, ascReqData.AspId,
-			ascReqData.SponId, ascReqData.SponStatus, umData, &updateSMpolicy); err != nil {
+		if err := validateSponsoredUsageMonitoring(smPolicy, ascReqData.SponStatus, umData); err != nil {
 			problemDetail := util.GetProblemDetail(err.Error(), util.REQUESTED_SERVICE_NOT_AUTHORIZED)
 			return nil, "", &problemDetail
 		}
+		applySponsoredConnectivityInformation(smPolicy, relatedPccRuleIds, ascReqData.AspId,
+			ascReqData.SponId, ascReqData.SponStatus, umData, &updateSMpolicy)
 	}
 
 	// Request of access network information
@@ -562,7 +567,7 @@ func (p *Processor) postAppSessCtxProcedure(appSessCtx *models.Pcf_PolAuth_AppSe
 		smPolicyID := fmt.Sprintf("%s-%d", ue.Supi, smPolicy.PolicyContext.PduSessionId)
 		notification := models.Pcf_SMPolCtrl_SmPolicyNotification{
 			ResourceUri:      util.GetResourceUri(models.Nrf_NFMgmt_ServiceName_NPCF_SMPOLICYCONTROL, smPolicyID),
-			SmPolicyDecision: allocationDecision,
+			SmPolicyDecision: clonePolicyDecision(allocationDecision),
 		}
 		go p.SendSMPolicyUpdateNotification(smPolicy.PolicyContext.NotificationUri, &notification)
 	}
@@ -631,6 +636,8 @@ func (p *Processor) HandleDeleteAppSessionContext(
 		evsNotif = p.waitAccessNetworkInfo(appSession, eventsSubscReqData.ReqAnis, aniReport)
 	}
 
+	smPolicy.ReportsMu.Lock()
+	defer smPolicy.ReportsMu.Unlock()
 	// Remove related pcc rule resource
 	deletedSmPolicyDec := models.Pcf_SMPolCtrl_SmPolicyDecision{}
 	for _, pccRuleID := range appSession.RelatedPccRuleIds {
@@ -689,6 +696,10 @@ func (p *Processor) HandleGetAppSessionContext(
 	if val, ok := pcfSelf.AppSessionPool.Load(appSessionId); ok {
 		appSession = val.(*pcf_context.AppSessionData)
 	}
+	if appSession != nil && appSession.SmPolicyData != nil {
+		appSession.SmPolicyData.ReportsMu.Lock()
+		defer appSession.SmPolicyData.ReportsMu.Unlock()
+	}
 	if appSession == nil || appSession.Deleting() {
 		problemDetail := util.GetProblemDetail("can't find app session", util.APPLICATION_SESSION_CONTEXT_NOT_FOUND)
 		c.Set(sbi.IN_PB_DETAILS_CTX_STR, problemDetail.Cause)
@@ -697,6 +708,80 @@ func (p *Processor) HandleGetAppSessionContext(
 	}
 	logger.PolicyAuthLog.Tracef("App Session Id[%s] Get", appSessionId)
 	c.JSON(http.StatusOK, appSession.AppSessionContext)
+}
+
+// Clone under ReportsMu so an asynchronous N7 sender never walks maps
+// that a subsequent media update can change.
+func clonePolicyDecision(decision *models.Pcf_SMPolCtrl_SmPolicyDecision) *models.Pcf_SMPolCtrl_SmPolicyDecision {
+	return deepcopy.Copy(decision).(*models.Pcf_SMPolCtrl_SmPolicyDecision)
+}
+
+// Stage media changes with the previous rules removed so their flow matches,
+// precedence and guaranteed bandwidth can be reused by the replacement.
+// Leave AppSessions unset: RemovePccRule must not prune live ownership before
+// the entire PATCH is accepted (RFC 5789 §2, TS 29.514 §4.2.3.2).
+func stageMediaUpdate(session *pcf_context.AppSessionData) *pcf_context.AppSessionData {
+	policy := session.SmPolicyData
+	ctx := *session.AppSessionContext
+	req := *ctx.AscReqData
+	req.MedComponents = maps.Clone(req.MedComponents)
+	ctx.AscReqData = &req
+	return &pcf_context.AppSessionData{
+		AppSessionContext:    &ctx,
+		RelatedPccRuleIds:    maps.Clone(session.RelatedPccRuleIds),
+		PccRuleIdMapToCompId: maps.Clone(session.PccRuleIdMapToCompId),
+		SmPolicyData: &pcf_context.UeSmPolicyData{
+			PolicyContext:          policy.PolicyContext,
+			PolicyDecision:         clonePolicyDecision(policy.PolicyDecision),
+			TrafficInfluence:       deepcopy.Copy(policy.TrafficInfluence).(*pcf_context.TrafficInfluenceState),
+			PackFiltMapToPccRuleId: maps.Clone(policy.PackFiltMapToPccRuleId),
+			PccRuleIdGenerator:     policy.PccRuleIdGenerator,
+			PackFiltIdGenerator:    policy.PackFiltIdGenerator,
+			RemainGbrUL:            deepcopy.Copy(policy.RemainGbrUL).(*float64),
+			RemainGbrDL:            deepcopy.Copy(policy.RemainGbrDL).(*float64),
+		},
+	}
+}
+
+func commitMediaUpdate(session, staged *pcf_context.AppSessionData,
+	updated map[string]*models.Pcf_PolAuth_MediaComponent, replacements map[string]string,
+	deleted *models.Pcf_SMPolCtrl_SmPolicyDecision,
+) {
+	policy, next := session.SmPolicyData, staged.SmPolicyData
+	// Apply normal cleanup (including peer ownership and derived TI rules)
+	// only now. Never replace the whole decision or peer-owned maps.
+	for compN := range updated {
+		removeMediaComp(session, compN, deleted)
+	}
+	for _, id := range replacements {
+		rule := next.PolicyDecision.PccRules[id]
+		util.SetPccRuleRelatedData(policy.PolicyDecision, rule, nil, nil, nil, nil)
+		for _, qosID := range rule.RefQosData {
+			if policy.PolicyDecision.QosDecs == nil {
+				policy.PolicyDecision.QosDecs = make(map[string]*models.Pcf_SMPolCtrl_QosData)
+			}
+			policy.PolicyDecision.QosDecs[qosID] = next.PolicyDecision.QosDecs[qosID]
+		}
+		for _, tcID := range rule.RefTcData {
+			if policy.PolicyDecision.TraffContDecs == nil {
+				policy.PolicyDecision.TraffContDecs = make(map[string]*models.Pcf_SMPolCtrl_TrafficControlData)
+			}
+			policy.PolicyDecision.TraffContDecs[tcID] = next.PolicyDecision.TraffContDecs[tcID]
+		}
+		for _, flow := range rule.FlowInfos {
+			if next.PackFiltMapToPccRuleId[flow.PackFiltId] == id {
+				policy.PackFiltMapToPccRuleId[flow.PackFiltId] = id
+			}
+		}
+	}
+	policy.PccRuleIdGenerator = next.PccRuleIdGenerator
+	policy.PackFiltIdGenerator = next.PackFiltIdGenerator
+	if policy.RemainGbrUL != nil {
+		*policy.RemainGbrUL = *next.RemainGbrUL
+	}
+	if policy.RemainGbrDL != nil {
+		*policy.RemainGbrDL = *next.RemainGbrDL
+	}
 }
 
 // HandleModAppSession - Modifies an existing Individual Application Session Context
@@ -711,6 +796,10 @@ func (p *Processor) HandleModAppSessionContext(
 	var appSession *pcf_context.AppSessionData
 	if val, ok := pcfSelf.AppSessionPool.Load(appSessionId); ok {
 		appSession = val.(*pcf_context.AppSessionData)
+	}
+	if appSession != nil && appSession.SmPolicyData != nil && appSessionContextUpdateData.BdtRefId == "" {
+		appSession.SmPolicyData.ReportsMu.Lock()
+		defer appSession.SmPolicyData.ReportsMu.Unlock()
 	}
 	if appSession == nil || appSession.Deleting() {
 		problemDetail := util.GetProblemDetail("can't find app session", util.APPLICATION_SESSION_CONTEXT_NOT_FOUND)
@@ -737,15 +826,6 @@ func (p *Processor) HandleModAppSessionContext(
 		c.JSON(int(problemDetail.Status), problemDetail)
 		return
 	}
-	// Roll back the rules installed below if the request is rejected before the RelatedPccRuleIds write-back.
-	policyAuthSnap := snapshotPolicyAuth(smPolicy)
-	var createdRuleIds []string
-	committed := false
-	defer func() {
-		if !committed {
-			rollbackPolicyAuth(smPolicy, policyAuthSnap, createdRuleIds)
-		}
-	}()
 	// Validate sponsored connectivity before media processing mutates shared policy state.
 	// A rejected update must not leave rules without app-session ownership (issue #1185).
 	var umData *models.Pcf_SMPolCtrl_UsageMonitoringData
@@ -787,8 +867,33 @@ func (p *Processor) HandleModAppSessionContext(
 	deletedMediaRules := models.Pcf_SMPolCtrl_SmPolicyDecision{}
 	updatedMedia := make(map[string]*models.Pcf_PolAuth_MediaComponent)
 
-	if appSessionContextUpdateData.MedComponents != nil {
+	// Check the remaining rejection paths before publishing any media change.
+	if appSessionContextUpdateData.AfRoutReq != nil && traffRoutSupp {
+		if appSessionContextUpdateData.AfRoutReq.SpVal == nil {
+			problemDetail := util.GetProblemDetail("Field afRoutReq.spVal is nil", util.ERROR_REQUEST_PARAMETERS)
+			c.Set(sbi.IN_PB_DETAILS_CTX_STR, problemDetail.Cause)
+			c.JSON(int(problemDetail.Status), problemDetail)
+			return
+		}
+	}
+	if appSessionContextUpdateData.EvSubsc != nil {
+		if pd := validateAniSubscription(appSessionContextUpdateData.EvSubsc.Events,
+			appSessionContextUpdateData.EvSubsc.ReqAnis, negotiatedSuppFeat(appSessCtx)); pd != nil {
+			c.Set(sbi.IN_PB_DETAILS_CTX_STR, pd.Cause)
+			c.JSON(int(pd.Status), pd)
+			return
+		}
+	}
+
+	if len(appSessionContextUpdateData.MedComponents) > 0 {
+		staged := stageMediaUpdate(appSession)
+		smPolicy := staged.SmPolicyData
 		precedence := getAvailablePrecedence(smPolicy.PolicyDecision.PccRules)
+		// Remove all superseded flows first; a new flow must not bind to
+		// another component's old rule based on map iteration order.
+		for compN := range appSessionContextUpdateData.MedComponents {
+			removeMediaComp(staged, compN, nil)
+		}
 		for compN, medCompRm := range appSessionContextUpdateData.MedComponents {
 			if medCompRm != nil && medCompRm.AfRoutReq != nil && medCompRm.AfRoutReq.SpVal == nil {
 				problemDetail := util.GetProblemDetail("Field afRoutReq.spVal is nil", util.ERROR_REQUEST_PARAMETERS)
@@ -797,7 +902,6 @@ func (p *Processor) HandleModAppSessionContext(
 				return
 			}
 			medComp := transferMedCompRmToMedComp(medCompRm)
-			removeMediaComp(appSession, compN, &deletedMediaRules)
 			updatedMedia[compN] = medComp
 			if zero.IsZero(medComp) {
 				// remove MediaComp(media Comp is null)
@@ -815,7 +919,7 @@ func (p *Processor) HandleModAppSessionContext(
 			if medComp.MedSubComps != nil {
 				for _, medSubComp := range medComp.MedSubComps {
 					if tempPccRule, problemDetail := handleMediaSubComponent(smPolicy, medComp,
-						&medSubComp, var5qi, &createdRuleIds); problemDetail != nil {
+						&medSubComp, var5qi, nil); problemDetail != nil {
 						c.Set(sbi.IN_PB_DETAILS_CTX_STR, problemDetail.Cause)
 						c.JSON(int(problemDetail.Status), problemDetail)
 						return
@@ -859,7 +963,6 @@ func (p *Processor) HandleModAppSessionContext(
 					}
 				}
 				util.SetPccRuleRelatedData(smPolicy.PolicyDecision, pccRule, nil, &qosData, nil, nil)
-				createdRuleIds = append(createdRuleIds, pccRule.PccRuleId)
 				smPolicy.PccRuleIdGenerator++
 				if precedence < Precedence_Maximum {
 					precedence++
@@ -884,28 +987,23 @@ func (p *Processor) HandleModAppSessionContext(
 			// Modify provisioning of traffic routing information
 			if traffRoutSupp {
 				pccRule = provisioningOfTrafficRoutingInfo(smPolicy, appID, routeReq, medComp.FStatus,
-					&createdRuleIds)
+					nil)
 			}
 			key := fmt.Sprintf("%d", medComp.MedCompN)
 			relatedPccRuleIds[key] = pccRule.PccRuleId
 			updateSMpolicy = true
 		}
+		commitMediaUpdate(appSession, staged, updatedMedia, relatedPccRuleIds, &deletedMediaRules)
 	}
 
 	// Update of traffic routing information
 	// TODO: check ascUpdateData.AfAppId with appSessCtx.AscReqData.AfAppId (now ascUpdateData.AfAppId is empty)
 	if appSessionContextUpdateData.AfRoutReq != nil && traffRoutSupp {
-		if appSessionContextUpdateData.AfRoutReq.SpVal == nil {
-			problemDetail := util.GetProblemDetail("Field afRoutReq.spVal is nil", util.ERROR_REQUEST_PARAMETERS)
-			c.Set(sbi.IN_PB_DETAILS_CTX_STR, problemDetail.Cause)
-			c.JSON(int(problemDetail.Status), problemDetail)
-			return
-		}
 		logger.PolicyAuthLog.Infof("Update Traffic Routing info - [%+v]", appSessionContextUpdateData.AfRoutReq)
 		appSessCtx.AscReqData.AfRoutReq = transferAfRoutReqRmToAfRoutReq(appSessionContextUpdateData.AfRoutReq)
 		// Update SmPolicyDecision
 		pccRule := provisioningOfTrafficRoutingInfo(smPolicy,
-			appSessCtx.AscReqData.AfAppId, appSessCtx.AscReqData.AfRoutReq, "", &createdRuleIds)
+			appSessCtx.AscReqData.AfAppId, appSessCtx.AscReqData.AfRoutReq, "", nil)
 		key := fmt.Sprintf("appID-%s", appSessCtx.AscReqData.AfAppId)
 		relatedPccRuleIds[key] = pccRule.PccRuleId
 		updateSMpolicy = true
@@ -917,12 +1015,6 @@ func (p *Processor) HandleModAppSessionContext(
 	}
 
 	if appSessionContextUpdateData.EvSubsc != nil {
-		if pd := validateAniSubscription(appSessionContextUpdateData.EvSubsc.Events,
-			appSessionContextUpdateData.EvSubsc.ReqAnis, negotiatedSuppFeat(appSessCtx)); pd != nil {
-			c.Set(sbi.IN_PB_DETAILS_CTX_STR, pd.Cause)
-			c.JSON(int(pd.Status), pd)
-			return
-		}
 		for _, subs := range appSessionContextUpdateData.EvSubsc.Events {
 			if subs.NotifMethod == "" {
 				// default value "EVENT_DETECTION"
@@ -987,13 +1079,8 @@ func (p *Processor) HandleModAppSessionContext(
 
 	// Modification provisioning of sponsored connectivity information
 	if appSessionContextUpdateData.AspId != "" && appSessionContextUpdateData.SponId != "" {
-		if err := handleSponsoredConnectivityInformation(smPolicy, relatedPccRuleIds, appSessionContextUpdateData.AspId,
-			appSessionContextUpdateData.SponId, appSessionContextUpdateData.SponStatus, umData, &updateSMpolicy); err != nil {
-			problemDetail := util.GetProblemDetail(err.Error(), util.REQUESTED_SERVICE_NOT_AUTHORIZED)
-			c.Set(sbi.IN_PB_DETAILS_CTX_STR, problemDetail.Cause)
-			c.JSON(int(problemDetail.Status), problemDetail)
-			return
-		}
+		applySponsoredConnectivityInformation(smPolicy, relatedPccRuleIds, appSessionContextUpdateData.AspId,
+			appSessionContextUpdateData.SponId, appSessionContextUpdateData.SponStatus, umData, &updateSMpolicy)
 	}
 
 	// Request of access network information
@@ -1024,8 +1111,6 @@ func (p *Processor) HandleModAppSessionContext(
 		appSession.EventUri = ""
 		appSessCtx.AscReqData.EvSubsc = nil
 	}
-	// The app session owns the rules now: commit.
-	committed = true
 	appSessCtx.EvsNotif = &models.Pcf_PolAuth_EventsNotification{}
 	// Set Event Subsciption related Data
 	if len(eventSubs) > 0 {
@@ -1082,7 +1167,7 @@ func (p *Processor) HandleModAppSessionContext(
 		smPolicyID := fmt.Sprintf("%s-%d", smPolicy.PcfUe.Supi, smPolicy.PolicyContext.PduSessionId)
 		notification := models.Pcf_SMPolCtrl_SmPolicyNotification{
 			ResourceUri:      util.GetResourceUri(models.Nrf_NFMgmt_ServiceName_NPCF_SMPOLICYCONTROL, smPolicyID),
-			SmPolicyDecision: allocationDecision,
+			SmPolicyDecision: clonePolicyDecision(allocationDecision),
 		}
 		go p.SendSMPolicyUpdateNotification(smPolicy.PolicyContext.NotificationUri, &notification)
 		logger.PolicyAuthLog.Tracef("Send SM Policy[%s] Update Notification", smPolicyID)
@@ -1123,6 +1208,10 @@ func (p *Processor) HandleDeleteEventsSubscContext(
 	if val, ok := pcfSelf.AppSessionPool.Load(appSessionId); ok {
 		appSession = val.(*pcf_context.AppSessionData)
 	}
+	if appSession != nil && appSession.SmPolicyData != nil {
+		appSession.SmPolicyData.ReportsMu.Lock()
+		defer appSession.SmPolicyData.ReportsMu.Unlock()
+	}
 	if appSession == nil || appSession.Deleting() {
 		problemDetail := util.GetProblemDetail("can't find app session", util.APPLICATION_SESSION_CONTEXT_NOT_FOUND)
 		c.Set(sbi.IN_PB_DETAILS_CTX_STR, problemDetail.Cause)
@@ -1150,7 +1239,7 @@ func (p *Processor) HandleDeleteEventsSubscContext(
 		smPolicyID := fmt.Sprintf("%s-%d", smPolicy.PcfUe.Supi, smPolicy.PolicyContext.PduSessionId)
 		notification := models.Pcf_SMPolCtrl_SmPolicyNotification{
 			ResourceUri:      util.GetResourceUri(models.Nrf_NFMgmt_ServiceName_NPCF_SMPOLICYCONTROL, smPolicyID),
-			SmPolicyDecision: smPolicy.PolicyDecision,
+			SmPolicyDecision: clonePolicyDecision(smPolicy.PolicyDecision),
 		}
 		go p.SendSMPolicyUpdateNotification(smPolicy.PolicyContext.NotificationUri, &notification)
 		logger.PolicyAuthLog.Tracef("Send SM Policy[%s] Update Notification", smPolicyID)
@@ -1171,6 +1260,10 @@ func (p *Processor) HandleUpdateEventsSubscContext(
 	var appSession *pcf_context.AppSessionData
 	if val, ok := pcfSelf.AppSessionPool.Load(appSessionId); ok {
 		appSession = val.(*pcf_context.AppSessionData)
+	}
+	if appSession != nil && appSession.SmPolicyData != nil {
+		appSession.SmPolicyData.ReportsMu.Lock()
+		defer appSession.SmPolicyData.ReportsMu.Unlock()
 	}
 	if appSession == nil || appSession.Deleting() {
 		problemDetail := util.GetProblemDetail("can't find app session", util.APPLICATION_SESSION_CONTEXT_NOT_FOUND)
@@ -1321,7 +1414,7 @@ func (p *Processor) HandleUpdateEventsSubscContext(
 		smPolicyID := fmt.Sprintf("%s-%d", smPolicy.PcfUe.Supi, smPolicy.PolicyContext.PduSessionId)
 		notification := models.Pcf_SMPolCtrl_SmPolicyNotification{
 			ResourceUri:      util.GetResourceUri(models.Nrf_NFMgmt_ServiceName_NPCF_SMPOLICYCONTROL, smPolicyID),
-			SmPolicyDecision: allocationDecision,
+			SmPolicyDecision: clonePolicyDecision(allocationDecision),
 		}
 		go p.SendSMPolicyUpdateNotification(smPolicy.PolicyContext.NotificationUri, &notification)
 		logger.PolicyAuthLog.Tracef("Send SM Policy[%s] Update Notification", smPolicyID)
@@ -1480,14 +1573,11 @@ func validateSponsoredUsageMonitoring(smPolicy *pcf_context.UeSmPolicyData,
 	return nil
 }
 
-// provisioning of sponsored connectivity information
-func handleSponsoredConnectivityInformation(smPolicy *pcf_context.UeSmPolicyData, relatedPccRuleIds map[string]string,
+// Callers must validateSponsoredUsageMonitoring before applying any changes.
+func applySponsoredConnectivityInformation(smPolicy *pcf_context.UeSmPolicyData, relatedPccRuleIds map[string]string,
 	aspID, sponID string, sponStatus models.Pcf_PolAuth_SponsoringStatus, umData *models.Pcf_SMPolCtrl_UsageMonitoringData,
 	updateSMpolicy *bool,
-) error {
-	if err := validateSponsoredUsageMonitoring(smPolicy, sponStatus, umData); err != nil {
-		return err
-	}
+) {
 	if sponStatus == models.Pcf_PolAuth_SponsoringStatus_DISABLED {
 		logger.PolicyAuthLog.Debugf("Sponsored Connectivity is disabled by AF")
 		umID := util.GetUmId(aspID, sponID)
@@ -1546,7 +1636,6 @@ func handleSponsoredConnectivityInformation(smPolicy *pcf_context.UeSmPolicyData
 		}
 		// TODO: handling UE is roaming in VPLMN case
 	}
-	return nil
 }
 
 // The highest precedence for pcc rule is 23, the precedence lower than 254 is

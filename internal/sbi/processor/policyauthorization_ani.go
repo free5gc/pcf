@@ -353,6 +353,7 @@ func (p *Processor) waitAccessNetworkInfo(appSession *pcf_context.AppSessionData
 	reqAnis []models.Pcf_PolAuth_RequiredAccessInfo, aniReport <-chan models.Pcf_PolAuth_EventsNotification,
 ) *models.Pcf_PolAuth_EventsNotification {
 	smPolicy := appSession.SmPolicyData
+	smPolicy.ReportsMu.Lock()
 	// Keeps the request from being withdrawn by ArrangeExistEventSubscription while waiting.
 	if appSession.Events == nil {
 		appSession.Events = make(map[models.Pcf_PolAuth_AfEvent]models.Pcf_PolAuth_AfNotifMethod)
@@ -364,8 +365,10 @@ func (p *Processor) waitAccessNetworkInfo(appSession *pcf_context.AppSessionData
 	smPolicyID := fmt.Sprintf("%s-%d", smPolicy.PcfUe.Supi, smPolicy.PolicyContext.PduSessionId)
 	notification := models.Pcf_SMPolCtrl_SmPolicyNotification{
 		ResourceUri:      util.GetResourceUri(models.Nrf_NFMgmt_ServiceName_NPCF_SMPOLICYCONTROL, smPolicyID),
-		SmPolicyDecision: smPolicy.PolicyDecision,
+		SmPolicyDecision: clonePolicyDecision(smPolicy.PolicyDecision),
 	}
+	// The synchronous callback can deliver a report under ReportsMu.
+	smPolicy.ReportsMu.Unlock()
 	timer := time.NewTimer(aniDeletionTimeout)
 	defer timer.Stop()
 	// Sent synchronously, as the deletion waits anyway: the decision is not read while other requests
