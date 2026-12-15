@@ -578,6 +578,31 @@ func (p *Processor) HandleDeleteSmPolicyContextRequest(
 
 	pcfSelf := p.Context()
 
+	// Keep the association and all its dependent resources available for a
+	// retry until BSF deregistration succeeds (TS 29.512 clause 4.2.5.2).
+	if smPolicy.BsfBindingId != "" {
+		err := p.Consumer().DeletePCFBinding(c.Request.Context(), smPolicy.BsfBindingId, smPolicy.BsfBindingRoot)
+		if err != nil {
+			logger.SmPolicyLog.Warnf("Failed to delete PCF binding from BSF: %v", err)
+			problem := models.ProblemDetails{
+				Status: http.StatusInternalServerError,
+				Cause:  "SYSTEM_FAILURE",
+				Detail: "Could not deregister the PCF binding",
+			}
+			c.Set(sbi.IN_PB_DETAILS_CTX_STR, problem.Cause)
+			c.JSON(http.StatusInternalServerError, problem)
+			return
+		}
+	}
+
+	groups, claimed := ue.TakeSmPolicyForDeletion(smPolicyId, smPolicy)
+	if !claimed {
+		problem := util.GetProblemDetail("smPolicyID not found in PCF", util.CONTEXT_NOT_FOUND)
+		c.Set(sbi.IN_PB_DETAILS_CTX_STR, problem.Cause)
+		c.JSON(int(problem.Status), problem)
+		return
+	}
+
 	problemDetail, err := p.Consumer().RemoveInfluenceDataSubscription(ue, smPolicy.SubscriptionID)
 	if problemDetail != nil {
 		logger.SmPolicyLog.Errorf("Remove UDR Influence Data Subscription Failed Problem[%+v]", problemDetail)
@@ -585,24 +610,12 @@ func (p *Processor) HandleDeleteSmPolicyContextRequest(
 		logger.SmPolicyLog.Errorf("Remove UDR Influence Data Subscription Error[%v]", err.Error())
 	}
 
-	// Delete PCF binding from BSF if binding ID exists
-	if smPolicy.BsfBindingId != "" {
-		if err := p.Consumer().DeletePCFBinding(smPolicy.BsfBindingId); err != nil {
-			logger.SmPolicyLog.Warnf("Failed to delete PCF binding from BSF: %v", err)
-			// Continue with deletion even if BSF cleanup fails
-		} else {
-			logger.SmPolicyLog.Infof("Successfully deleted PCF binding from BSF: %s", smPolicy.BsfBindingId)
-		}
-	}
-
-	// Unsubscrice UDR
-	ue.DeleteSmPolicy(smPolicyId)
 	logger.SmPolicyLog.Tracef("SMPolicy smPolicyID[%s] DELETE", smPolicyId)
 
 	// Release related App Session (subclause 4.2.5.3 in TS29514)
 	p.terminateAppSessions(smPolicy, deleteData)
 
-	for _, ratingGroup := range ue.RatingGroupData[smPolicyId] {
+	for _, ratingGroup := range groups {
 		filterCharging := bson.M{
 			"ueId":        ue.Supi,
 			"ratingGroup": ratingGroup,
@@ -613,7 +626,6 @@ func (p *Processor) HandleDeleteSmPolicyContextRequest(
 		}
 		pcfSelf.RatingGroupIdGenerator.FreeID(int64(ratingGroup))
 	}
-	delete(ue.RatingGroupData, smPolicyId)
 	c.Status(http.StatusNoContent)
 }
 

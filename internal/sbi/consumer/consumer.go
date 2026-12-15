@@ -82,6 +82,6 @@ func (c *Consumer) UpdatePCFBinding(bindingId string, smPolicyData *pcf_context.
 	return c.nbsfService.UpdatePCFBinding(bindingId, smPolicyData)
 }
 
-func (c *Consumer) DeletePCFBinding(bindingId string) error {
-	return c.nbsfService.DeletePCFBinding(bindingId)
+func (c *Consumer) DeletePCFBinding(ctx context.Context, bindingId, bsfUri string) error {
+	return c.nbsfService.DeletePCFBinding(ctx, bindingId, bsfUri)
 }

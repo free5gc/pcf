@@ -24,13 +24,13 @@ import (
 type nbsfService struct {
 	consumer *Consumer
 
-	httpClientMu sync.RWMutex
+	httpClientMu sync.Mutex
 	httpClient   *http.Client
 }
 
 func (s *nbsfService) getHTTPClient() *http.Client {
-	s.httpClientMu.RLock()
-	defer s.httpClientMu.RUnlock()
+	s.httpClientMu.Lock()
+	defer s.httpClientMu.Unlock()
 	if s.httpClient == nil {
 		s.httpClient = &http.Client{Transport: &http.Transport{
 			Proxy:                 http.ProxyFromEnvironment,
@@ -45,6 +45,14 @@ func (s *nbsfService) getHTTPClient() *http.Client {
 		}}
 	}
 	return s.httpClient
+}
+
+// Registration and deletion must use the same BSF. Do not follow
+// redirects to another API root or turn a DELETE into a GET.
+func (s *nbsfService) bindingLifecycleClient() *http.Client {
+	client := *s.getHTTPClient()
+	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	return &client
 }
 
 // isBSFEnabled checks if BSF integration is enabled in configuration
@@ -157,7 +165,7 @@ func (s *nbsfService) RegisterPCFBinding(smPolicyData *pcf_context.UeSmPolicyDat
 	req.Header.Set("Accept", "application/json")
 
 	// Send request
-	client := s.getHTTPClient()
+	client := s.bindingLifecycleClient()
 	resp, err := client.Do(req)
 	if err != nil {
 		logger.ConsumerLog.Errorf("Failed to register PCF binding in BSF: %v", err)
@@ -177,6 +185,9 @@ func (s *nbsfService) RegisterPCFBinding(smPolicyData *pcf_context.UeSmPolicyDat
 			parts := strings.Split(location, "/")
 			if len(parts) > 0 {
 				bindingId := parts[len(parts)-1]
+				// IDs are scoped to the registering BSF. Rediscovery could send a
+				// retry to a different instance and mistake its 404 for success.
+				smPolicyData.BsfBindingRoot = bsfUri
 				logger.ConsumerLog.Infof("Successfully registered PCF binding in BSF: %s", bindingId)
 				return bindingId, nil
 			}
@@ -277,36 +288,24 @@ func (s *nbsfService) UpdatePCFBinding(bindingId string, smPolicyData *pcf_conte
 	return fmt.Errorf("unexpected response status: %d", resp.StatusCode)
 }
 
-// DeletePCFBinding removes PCF binding from BSF
-// Returns nil (success) if BSF is not available or bindingId is empty (fallback mode)
-func (s *nbsfService) DeletePCFBinding(bindingId string) error {
-	// Check if BSF is enabled in configuration
-	if !s.isBSFEnabled() {
-		logger.ConsumerLog.Debugf("BSF integration is disabled in configuration")
-		return nil
-	}
-
-	// If no binding ID, skip BSF deletion (fallback mode)
+// DeletePCFBinding removes a known binding from the BSF that issued it.
+func (s *nbsfService) DeletePCFBinding(parent context.Context, bindingId, bsfUri string) error {
 	if bindingId == "" {
-		logger.ConsumerLog.Debugf("No BSF binding ID provided, skipping BSF deletion")
 		return nil
 	}
-
-	bsfUri, err := s.BSFSelection()
-	if err != nil {
-		logger.ConsumerLog.Warnf("BSF selection failed, skipping BSF deletion: %v", err)
-		return nil // Return success to continue without BSF
+	if !s.isBSFEnabled() || bsfUri == "" {
+		return fmt.Errorf("registering BSF unavailable")
 	}
 
-	// Create HTTP request
+	ctx, cancel := context.WithTimeout(parent, 3*time.Second)
+	defer cancel()
 	deleteURL := fmt.Sprintf("%s/nbsf-management/v1/pcfBindings/%s", bsfUri, bindingId)
-	req, err := http.NewRequestWithContext(context.Background(), "DELETE", deleteURL, nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodDelete, deleteURL, nil)
 	if err != nil {
 		return fmt.Errorf("failed to create request: %w", err)
 	}
 
-	// Send request
-	client := s.getHTTPClient()
+	client := s.bindingLifecycleClient()
 	resp, err := client.Do(req)
 	if err != nil {
 		logger.ConsumerLog.Errorf("Failed to delete PCF binding from BSF: %v", err)
@@ -318,7 +317,16 @@ func (s *nbsfService) DeletePCFBinding(bindingId string) error {
 		}
 	}()
 
-	if resp.StatusCode == http.StatusNoContent || resp.StatusCode == http.StatusNotFound {
+	// TS 29.521 clause 4.2.3.2: a retry after a lost 204 can return 404.
+	// Distinguish the BSF's missing binding from an unrelated routing error.
+	if resp.StatusCode == http.StatusNotFound {
+		var problem models.ProblemDetails
+		if err := json.NewDecoder(resp.Body).Decode(&problem); err == nil &&
+			problem.Cause == "RESOURCE_NOT_FOUND" && (problem.Status == 0 || problem.Status == http.StatusNotFound) {
+			return nil
+		}
+	}
+	if resp.StatusCode == http.StatusNoContent {
 		logger.ConsumerLog.Infof("Successfully deleted PCF binding %s from BSF", bindingId)
 		return nil
 	}

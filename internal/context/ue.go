@@ -112,7 +112,8 @@ type UeSmPolicyData struct {
 	TrafficInfluence *TrafficInfluenceState
 	SubscriptionID   string
 	// BSF Integration
-	BsfBindingId string
+	BsfBindingId   string
+	BsfBindingRoot string `json:"-"` // API root of the BSF that issued the binding ID
 }
 
 // Caller must hold AMPolicyMu while creating and initializing the policy.
@@ -205,6 +206,20 @@ func (ue *UeContext) DeleteSmPolicy(smPolicyID string) {
 	ue.SmPolicyMu.Lock()
 	defer ue.SmPolicyMu.Unlock()
 	delete(ue.SmPolicyData, smPolicyID)
+}
+
+// TakeSmPolicyForDeletion claims local cleanup once, and only for the policy
+// whose BSF deletion completed. A retry can overlap a delayed BSF response.
+func (ue *UeContext) TakeSmPolicyForDeletion(id string, policy *UeSmPolicyData) ([]int32, bool) {
+	ue.SmPolicyMu.Lock()
+	defer ue.SmPolicyMu.Unlock()
+	if policy == nil || ue.SmPolicyData[id] != policy {
+		return nil, false
+	}
+	delete(ue.SmPolicyData, id)
+	groups := ue.RatingGroupData[id]
+	delete(ue.RatingGroupData, id)
+	return groups, true
 }
 
 // Remove Pcc rule which PccRuleId in the policy
