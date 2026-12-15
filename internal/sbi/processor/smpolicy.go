@@ -7,6 +7,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/gin-gonic/gin"
 	"go.mongodb.org/mongo-driver/bson"
@@ -660,6 +661,10 @@ func (p *Processor) HandleUpdateSmPolicyContextRequest(
 		c.JSON(int(problemDetail.Status), problemDetail)
 		return
 	}
+	// Serialize UE-initiated rule and packet-filter changes with N5 media updates.
+	smPolicy.ReportsMu.Lock()
+	unlock := sync.OnceFunc(smPolicy.ReportsMu.Unlock)
+	defer unlock()
 	smPolicyDecision := smPolicy.PolicyDecision
 	smPolicyContext := smPolicy.PolicyContext
 	errCause := ""
@@ -1023,6 +1028,8 @@ func (p *Processor) HandleUpdateSmPolicyContextRequest(
 		}
 	}
 
+	// handleRuleReports acquires ReportsMu itself and can notify AFs.
+	unlock()
 	// PCC Rule Error Report (subclause 4.2.4.15 in TS29512), notified with the other AF events; an
 	// access network information report answers its request (subclause 4.2.4.9 in TS29512).
 	resumeDeletions := p.handleRuleReports(smPolicy, afEventsNotification, request.AccuUsageReports,
@@ -1051,6 +1058,8 @@ func (p *Processor) HandleUpdateSmPolicyContextRequest(
 	}
 
 	logger.SmPolicyLog.Tracef("SMPolicy smPolicyID[%s] Update", smPolicyId)
+	smPolicy.ReportsMu.Lock()
+	defer smPolicy.ReportsMu.Unlock()
 	if snapshotErr == nil {
 		updated, err := updatedSmPolicyDecision(decisionBefore, smPolicyDecision)
 		if err == nil {
