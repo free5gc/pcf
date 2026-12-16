@@ -134,3 +134,25 @@ func TestPostUEPoliciesProcedureConcurrentCreatesForSameSupi(t *testing.T) {
 	}
 	require.Len(t, seen, n)
 }
+
+// TestPostUEPoliciesProcedureRejectsMalformedPlmnWithoutLeakingUeContext checks the fix for the
+// second review finding: a malformed ServingPlmn (the only attacker-reachable way to make the
+// encoder fail, since ntnSliceSNSSAI/DNN are fixed) must be rejected before any UeContext is
+// created, not after - otherwise repeated requests with unique fake SUPIs and bad PLMNs could
+// pad UePool with orphaned entries indefinitely.
+func TestPostUEPoliciesProcedureRejectsMalformedPlmnWithoutLeakingUeContext(t *testing.T) {
+	p := newTestProcessor()
+	supi := "imsi-001010000000098"
+	req := models.Pcf_UEPolCtrl_PolicyAssociationRequest{
+		Supi:            supi,
+		NotificationUri: "http://amf.example.com/callback",
+		ServingPlmn:     &models.PlmnIdNid{Mcc: "not-digits", Mnc: "01"},
+	}
+
+	resp, _, problemDetails := p.PostUEPoliciesProcedure("", req)
+
+	require.Nil(t, resp)
+	require.NotNil(t, problemDetails)
+	_, ok := pcf_context.GetSelf().UePool.Load(supi)
+	require.False(t, ok, "malformed request must not leave a UeContext behind")
+}
