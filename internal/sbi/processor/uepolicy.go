@@ -2,7 +2,6 @@ package processor
 
 import (
 	"encoding/base64"
-	"fmt"
 	"net/http"
 
 	"github.com/gin-gonic/gin"
@@ -33,14 +32,14 @@ func (p *Processor) HandleDeleteUEPoliciesPolAssoId(c *gin.Context, polAssoId st
 	logger.UePolicyLog.Infof("Handle UE Policy Association Delete")
 
 	ue := p.Context().PCFUeFindByPolicyId(polAssoId)
-	if ue == nil || ue.UEPolicyData[polAssoId] == nil {
+	if ue == nil || ue.GetUeUEPolicyData(polAssoId) == nil {
 		problemDetails := util.GetProblemDetail("polAssoId not found in PCF", util.CONTEXT_NOT_FOUND)
 		c.Set(sbi.IN_PB_DETAILS_CTX_STR, problemDetails.Cause)
 		c.JSON(int(problemDetails.Status), problemDetails)
 		return
 	}
 
-	delete(ue.UEPolicyData, polAssoId)
+	ue.DeleteUeUEPolicyData(polAssoId)
 	c.Status(http.StatusNoContent)
 }
 
@@ -48,7 +47,14 @@ func (p *Processor) HandleGetUEPoliciesPolAssoId(c *gin.Context, polAssoId strin
 	logger.UePolicyLog.Infof("Handle UE Policy Association Get")
 
 	ue := p.Context().PCFUeFindByPolicyId(polAssoId)
-	if ue == nil || ue.UEPolicyData[polAssoId] == nil {
+	if ue == nil {
+		problemDetails := util.GetProblemDetail("polAssoId not found in PCF", util.CONTEXT_NOT_FOUND)
+		c.Set(sbi.IN_PB_DETAILS_CTX_STR, problemDetails.Cause)
+		c.JSON(int(problemDetails.Status), problemDetails)
+		return
+	}
+	data := ue.GetUeUEPolicyData(polAssoId)
+	if data == nil {
 		problemDetails := util.GetProblemDetail("polAssoId not found in PCF", util.CONTEXT_NOT_FOUND)
 		c.Set(sbi.IN_PB_DETAILS_CTX_STR, problemDetails.Cause)
 		c.JSON(int(problemDetails.Status), problemDetails)
@@ -56,7 +62,7 @@ func (p *Processor) HandleGetUEPoliciesPolAssoId(c *gin.Context, polAssoId strin
 	}
 
 	rsp := models.Pcf_UEPolCtrl_PolicyAssociation{
-		UePolicy: base64.StdEncoding.EncodeToString(ue.UEPolicyData[polAssoId].UePolicy),
+		UePolicy: base64.StdEncoding.EncodeToString(data.UePolicy),
 	}
 	c.JSON(http.StatusOK, rsp)
 }
@@ -69,7 +75,14 @@ func (p *Processor) HandleUpdatePostUEPoliciesPolAssoId(
 	logger.UePolicyLog.Infof("Handle UE Policy Association Update")
 
 	ue := p.Context().PCFUeFindByPolicyId(polAssoId)
-	if ue == nil || ue.UEPolicyData[polAssoId] == nil {
+	if ue == nil {
+		problemDetails := util.GetProblemDetail("polAssoId not found in PCF", util.CONTEXT_NOT_FOUND)
+		c.Set(sbi.IN_PB_DETAILS_CTX_STR, problemDetails.Cause)
+		c.JSON(int(problemDetails.Status), problemDetails)
+		return
+	}
+	data := ue.GetUeUEPolicyData(polAssoId)
+	if data == nil {
 		problemDetails := util.GetProblemDetail("polAssoId not found in PCF", util.CONTEXT_NOT_FOUND)
 		c.Set(sbi.IN_PB_DETAILS_CTX_STR, problemDetails.Cause)
 		c.JSON(int(problemDetails.Status), problemDetails)
@@ -78,9 +91,10 @@ func (p *Processor) HandleUpdatePostUEPoliciesPolAssoId(
 
 	// Phase 1 scope: no dynamic rule re-evaluation on event triggers (LOC_CH/PRA_CH) - only
 	// NotificationUri can be updated. The static URSP already delivered does not change.
-	data := ue.UEPolicyData[polAssoId]
 	if req.NotificationUri != "" {
+		ue.UEPolicyMu.Lock()
 		data.NotificationUri = req.NotificationUri
+		ue.UEPolicyMu.Unlock()
 	}
 
 	c.JSON(http.StatusOK, models.Pcf_UEPolCtrl_PolicyUpdate{})
@@ -106,13 +120,21 @@ func (p *Processor) HandlePostUEPolicies(
 func (p *Processor) PostUEPoliciesProcedure(polAssoId string,
 	req models.Pcf_UEPolCtrl_PolicyAssociationRequest,
 ) (*models.Pcf_UEPolCtrl_PolicyAssociation, string, *models.ProblemDetails) {
+	// Validate before creating any state, so a malformed request never leaves behind an
+	// orphaned UeContext (or UEPolicyData entry) that nothing ever cleans up.
+	if req.ServingPlmn == nil {
+		problemDetail := util.GetProblemDetail("Missing Mandatory IE", util.ERROR_REQUEST_PARAMETERS)
+		return nil, "", &problemDetail
+	}
+
 	pcfSelf := p.Context()
 
 	var ue *pcf_context.UeContext
 	if val, ok := pcfSelf.UePool.Load(req.Supi); ok {
 		ue = val.(*pcf_context.UeContext)
 	}
-	if ue == nil {
+	wasNewUe := ue == nil
+	if wasNewUe {
 		newUe, err := pcfSelf.NewPCFUe(req.Supi)
 		if err != nil {
 			problemDetail := util.GetProblemDetail("Supi Format Error", util.ERROR_REQUEST_PARAMETERS)
@@ -121,25 +143,21 @@ func (p *Processor) PostUEPoliciesProcedure(polAssoId string,
 		ue = newUe
 	}
 
-	if req.ServingPlmn == nil {
-		problemDetail := util.GetProblemDetail("Missing Mandatory IE", util.ERROR_REQUEST_PARAMETERS)
-		return nil, "", &problemDetail
-	}
-
-	assolId := fmt.Sprintf("%s-%d", ue.Supi, ue.UEPolicyAssociationIDGenerator)
-	uePolicy := ue.NewUeUEPolicyData(assolId, req)
+	uePolicy, assolId := ue.NewUeUEPolicyData(req)
 
 	uePolicyBytes, err := pcf_context.BuildStaticSliceSteeringURSPCommand(
 		ntnPolicyPTI, ntnPolicyUPSC, req.ServingPlmn.Mcc, req.ServingPlmn.Mnc, ntnSliceSNSSAI, ntnSliceDNN,
 	)
 	if err != nil {
-		delete(ue.UEPolicyData, assolId)
+		ue.DeleteUeUEPolicyData(assolId)
+		if wasNewUe {
+			pcfSelf.UePool.Delete(ue.Supi)
+		}
 		problemDetail := util.GetProblemDetail("Failed to build UE Policy", util.USER_UNKNOWN)
 		logger.UePolicyLog.Errorf("BuildStaticSliceSteeringURSP error[%+v]", err)
 		return nil, "", &problemDetail
 	}
 	uePolicy.UePolicy = uePolicyBytes
-	ue.UEPolicyAssociationIDGenerator++
 
 	response := &models.Pcf_UEPolCtrl_PolicyAssociation{
 		Request:  deepcopy.Copy(&req).(*models.Pcf_UEPolCtrl_PolicyAssociationRequest),
