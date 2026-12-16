@@ -3,6 +3,7 @@ package processor
 import (
 	"encoding/base64"
 	"net/http"
+	"regexp"
 
 	"github.com/gin-gonic/gin"
 	"github.com/mohae/deepcopy"
@@ -117,30 +118,33 @@ func (p *Processor) HandlePostUEPolicies(
 	c.JSON(int(problemDetails.Status), problemDetails)
 }
 
+// mccPattern/mncPattern match the TS 23.003 clause 12.1 digit-string format for MCC (3 digits)
+// and MNC (2-3 digits), the same format ie.PlmnId.MarshalBinary requires.
+var mccPattern = regexp.MustCompile(`^\d{3}$`)
+var mncPattern = regexp.MustCompile(`^\d{2,3}$`)
+
 func (p *Processor) PostUEPoliciesProcedure(polAssoId string,
 	req models.Pcf_UEPolCtrl_PolicyAssociationRequest,
 ) (*models.Pcf_UEPolCtrl_PolicyAssociation, string, *models.ProblemDetails) {
 	// Validate before creating any state, so a malformed request never leaves behind an
-	// orphaned UeContext (or UEPolicyData entry) that nothing ever cleans up.
-	if req.ServingPlmn == nil {
+	// orphaned UeContext (or UEPolicyData entry) that nothing ever cleans up. This also makes
+	// the encoder call below effectively infallible for real requests - ntnSliceSNSSAI/DNN are
+	// fixed constants, so a validated ServingPlmn is the only variable encoder input.
+	if req.ServingPlmn == nil ||
+		!mccPattern.MatchString(req.ServingPlmn.Mcc) || !mncPattern.MatchString(req.ServingPlmn.Mnc) {
 		problemDetail := util.GetProblemDetail("Missing Mandatory IE", util.ERROR_REQUEST_PARAMETERS)
 		return nil, "", &problemDetail
 	}
 
 	pcfSelf := p.Context()
 
-	var ue *pcf_context.UeContext
-	if val, ok := pcfSelf.UePool.Load(req.Supi); ok {
-		ue = val.(*pcf_context.UeContext)
-	}
-	wasNewUe := ue == nil
-	if wasNewUe {
-		newUe, err := pcfSelf.NewPCFUe(req.Supi)
-		if err != nil {
-			problemDetail := util.GetProblemDetail("Supi Format Error", util.ERROR_REQUEST_PARAMETERS)
-			return nil, "", &problemDetail
-		}
-		ue = newUe
+	// NewPCFUe is safe to call unconditionally: it returns the existing UeContext via
+	// LoadOrStore if one is already in UePool for this Supi, atomically, so there is no
+	// check-then-act window between a Load and a would-be Store here.
+	ue, err := pcfSelf.NewPCFUe(req.Supi)
+	if err != nil {
+		problemDetail := util.GetProblemDetail("Supi Format Error", util.ERROR_REQUEST_PARAMETERS)
+		return nil, "", &problemDetail
 	}
 
 	uePolicy, assolId := ue.NewUeUEPolicyData(req)
@@ -150,9 +154,10 @@ func (p *Processor) PostUEPoliciesProcedure(polAssoId string,
 	)
 	if err != nil {
 		ue.DeleteUeUEPolicyData(assolId)
-		if wasNewUe {
-			pcfSelf.UePool.Delete(ue.Supi)
-		}
+		// CompareAndDelete only removes the pool entry if it is still exactly this ue pointer,
+		// so a concurrent request that is legitimately using the same UeContext for other data
+		// (e.g. AM Policy) is never torn down here.
+		pcfSelf.UePool.CompareAndDelete(ue.Supi, ue)
 		problemDetail := util.GetProblemDetail("Failed to build UE Policy", util.USER_UNKNOWN)
 		logger.UePolicyLog.Errorf("BuildStaticSliceSteeringURSP error[%+v]", err)
 		return nil, "", &problemDetail
