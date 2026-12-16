@@ -2,6 +2,7 @@ package processor
 
 import (
 	"encoding/base64"
+	"sync"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -96,4 +97,40 @@ func TestGetAndDeleteUEPoliciesPolAssoId(t *testing.T) {
 
 	delete(found.UEPolicyData, polAssoId)
 	require.Nil(t, found.UEPolicyData[polAssoId])
+}
+
+// TestPostUEPoliciesProcedureConcurrentCreatesForSameSupi exercises the race the security
+// review flagged: concurrent Create requests for the same SUPI used to allocate PolAssoId and
+// write ue.UEPolicyData without synchronization, risking a fatal concurrent map write under -race.
+func TestPostUEPoliciesProcedureConcurrentCreatesForSameSupi(t *testing.T) {
+	p := newTestProcessor()
+	supi := "imsi-001010000000099"
+
+	const n = 20
+	ids := make(chan string, n)
+	var wg sync.WaitGroup
+	for i := 0; i < n; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			req := models.Pcf_UEPolCtrl_PolicyAssociationRequest{
+				Supi:            supi,
+				NotificationUri: "http://amf.example.com/callback",
+				ServingPlmn:     &models.PlmnIdNid{Mcc: "001", Mnc: "01"},
+			}
+			resp, locationHeader, problemDetails := p.PostUEPoliciesProcedure("", req)
+			require.Nil(t, problemDetails)
+			require.NotNil(t, resp)
+			ids <- locationHeader
+		}()
+	}
+	wg.Wait()
+	close(ids)
+
+	seen := make(map[string]bool)
+	for id := range ids {
+		require.False(t, seen[id], "PolAssoId %q allocated twice", id)
+		seen[id] = true
+	}
+	require.Len(t, seen, n)
 }
