@@ -25,6 +25,9 @@ type UeContext struct {
 	PolAssociationIDGenerator uint32
 	AMPolicyData              map[string]*UeAMPolicyData // use PolAssoId(ue.Supi-numPolId) as key
 
+	UEPolicyAssociationIDGenerator uint32
+	UEPolicyData                   map[string]*UeUEPolicyData // use PolAssoId(ue.Supi-numPolId) as key
+
 	// Udr Ref
 	UdrUri string
 	// SMPolicy
@@ -141,6 +144,38 @@ func (ue *UeContext) NewUeAMPolicyData(
 	}
 	ue.AMPolicyData[assolId].Pras = make(map[string]models.PresenceInfo)
 	return ue.AMPolicyData[assolId]
+}
+
+type UeUEPolicyData struct {
+	PolAssoId       string
+	AccessType      models.AccessType
+	NotificationUri string
+	ServingPlmn     *models.PlmnIdNid
+	Guami           *models.Guami
+	ServiceName     models.Nrf_NFMgmt_ServiceName
+	RatType         models.RatType
+	// the encoded TS 24.526 UE Policy container delivered to the UE
+	UePolicy []byte
+	// Corresponding UE
+	PcfUe *UeContext
+}
+
+// NewUeUEPolicyData returns created UeUEPolicyData data and insert this data to Ue.UEPolicyData with assolId as key
+func (ue *UeContext) NewUeUEPolicyData(
+	assolId string,
+	req models.Pcf_UEPolCtrl_PolicyAssociationRequest,
+) *UeUEPolicyData {
+	ue.UEPolicyData[assolId] = &UeUEPolicyData{
+		PolAssoId:       assolId,
+		AccessType:      req.AccessType,
+		NotificationUri: req.NotificationUri,
+		ServingPlmn:     req.ServingPlmn,
+		Guami:           req.Guami,
+		ServiceName:     req.ServiceName,
+		RatType:         req.RatType,
+		PcfUe:           ue,
+	}
+	return ue.UEPolicyData[assolId]
 }
 
 // returns UeSmPolicyData and insert related info to Ue with smPolId

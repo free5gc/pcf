@@ -13,6 +13,12 @@ import (
 	"net/http"
 
 	"github.com/gin-gonic/gin"
+
+	"github.com/free5gc/openapi"
+	"github.com/free5gc/openapi/models"
+	"github.com/free5gc/pcf/internal/logger"
+	"github.com/free5gc/pcf/internal/util"
+	"github.com/free5gc/util/metrics/sbi"
 )
 
 func (s *Server) getUePolicyRoutes() []Route {
@@ -45,17 +51,124 @@ func (s *Server) getUePolicyRoutes() []Route {
 }
 
 func (s *Server) HTTPDeleteIndividualUEPolicyAssociation(c *gin.Context) {
-	c.JSON(http.StatusNotImplemented, gin.H{})
+	polAssoId, _ := c.Params.Get("polAssoId")
+
+	if polAssoId == "" {
+		problemDetails := &models.ProblemDetails{
+			Title:  util.ERROR_INITIAL_PARAMETERS,
+			Status: http.StatusBadRequest,
+		}
+		c.Set(sbi.IN_PB_DETAILS_CTX_STR, http.StatusText(int(problemDetails.Status)))
+		c.JSON(int(problemDetails.Status), problemDetails)
+		return
+	}
+
+	s.Processor().HandleDeleteUEPoliciesPolAssoId(c, polAssoId)
 }
 
 func (s *Server) HTTPReadIndividualUEPolicyAssociation(c *gin.Context) {
-	c.JSON(http.StatusNotImplemented, gin.H{})
+	polAssoId, _ := c.Params.Get("polAssoId")
+
+	if polAssoId == "" {
+		problemDetails := &models.ProblemDetails{
+			Title:  util.ERROR_INITIAL_PARAMETERS,
+			Status: http.StatusBadRequest,
+		}
+		c.Set(sbi.IN_PB_DETAILS_CTX_STR, http.StatusText(int(problemDetails.Status)))
+		c.JSON(int(problemDetails.Status), problemDetails)
+		return
+	}
+
+	s.Processor().HandleGetUEPoliciesPolAssoId(c, polAssoId)
 }
 
 func (s *Server) HTTPReportObservedEventTriggersForIndividualUEPolicyAssociation(c *gin.Context) {
-	c.JSON(http.StatusNotImplemented, gin.H{})
+	var policyAssociationUpdateRequest models.Pcf_UEPolCtrl_PolicyAssociationUpdateRequest
+
+	requestBody, err := c.GetRawData()
+	if err != nil {
+		problemDetail := models.ProblemDetails{
+			Title:  "System failure",
+			Status: http.StatusInternalServerError,
+			Detail: err.Error(),
+			Cause:  "SYSTEM_FAILURE",
+		}
+		logger.UePolicyLog.Errorf("Get Request Body error: %+v", err)
+		c.Set(sbi.IN_PB_DETAILS_CTX_STR, problemDetail.Cause)
+		c.JSON(int(problemDetail.Status), problemDetail)
+		return
+	}
+
+	err = openapi.Deserialize(&policyAssociationUpdateRequest, requestBody, "application/json")
+	if err != nil {
+		problemDetail := "[Request Body] " + err.Error()
+		rsp := models.ProblemDetails{
+			Title:  "Malformed request syntax",
+			Status: http.StatusBadRequest,
+			Detail: problemDetail,
+		}
+		logger.UePolicyLog.Errorln(problemDetail)
+		c.Set(sbi.IN_PB_DETAILS_CTX_STR, http.StatusText(int(rsp.Status)))
+		c.JSON(int(rsp.Status), rsp)
+		return
+	}
+
+	polAssoId, _ := c.Params.Get("polAssoId")
+
+	if polAssoId == "" {
+		problemDetails := &models.ProblemDetails{
+			Title:  util.ERROR_INITIAL_PARAMETERS,
+			Status: http.StatusBadRequest,
+		}
+		c.Set(sbi.IN_PB_DETAILS_CTX_STR, http.StatusText(int(problemDetails.Status)))
+		c.JSON(int(problemDetails.Status), problemDetails)
+		return
+	}
+
+	s.Processor().HandleUpdatePostUEPoliciesPolAssoId(c, polAssoId, policyAssociationUpdateRequest)
 }
 
 func (s *Server) HTTPCreateIndividualUEPolicyAssociation(c *gin.Context) {
-	c.JSON(http.StatusNotImplemented, gin.H{})
+	var policyAssociationRequest models.Pcf_UEPolCtrl_PolicyAssociationRequest
+	requestBody, err := c.GetRawData()
+	if err != nil {
+		problemDetail := models.ProblemDetails{
+			Title:  "System failure",
+			Status: http.StatusInternalServerError,
+			Detail: err.Error(),
+			Cause:  "SYSTEM_FAILURE",
+		}
+		logger.UePolicyLog.Errorf("Get Request Body error: %+v", err)
+		c.Set(sbi.IN_PB_DETAILS_CTX_STR, problemDetail.Cause)
+		c.JSON(int(problemDetail.Status), problemDetail)
+		return
+	}
+
+	err = openapi.Deserialize(&policyAssociationRequest, requestBody, "application/json")
+	if err != nil {
+		problemDetail := "[Request Body] " + err.Error()
+		rsp := models.ProblemDetails{
+			Title:  "Malformed request syntax",
+			Status: http.StatusBadRequest,
+			Detail: problemDetail,
+		}
+		logger.UePolicyLog.Errorln(problemDetail)
+		c.Set(sbi.IN_PB_DETAILS_CTX_STR, http.StatusText(int(rsp.Status)))
+		c.JSON(int(rsp.Status), rsp)
+		return
+	}
+
+	if policyAssociationRequest.Supi == "" ||
+		policyAssociationRequest.NotificationUri == "" ||
+		policyAssociationRequest.ServingPlmn == nil {
+		rsp := util.GetProblemDetail("Missing Mandatory IE", util.ERROR_REQUEST_PARAMETERS)
+		logger.UePolicyLog.Errorln(rsp.Detail)
+		c.Set(sbi.IN_PB_DETAILS_CTX_STR, rsp.Cause)
+		c.JSON(int(rsp.Status), rsp)
+		return
+	}
+
+	polAssoId, _ := c.Params.Get("polAssoId")
+
+	s.Processor().HandlePostUEPolicies(c, polAssoId, policyAssociationRequest)
 }

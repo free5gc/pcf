@@ -5,6 +5,7 @@ go 1.26.2
 require (
 	github.com/asaskevich/govalidator v0.0.0-20210307081110-f21760c49a8d
 	github.com/cydev/zero v0.0.0-20160322155811-4a4535dd56e7
+	github.com/free5gc/nas v1.2.4-0.20260707083822-348faf940c55
 	github.com/free5gc/openapi v1.3.1-0.20261130024651-2520c432d4ed
 	github.com/free5gc/util v1.4.1-0.20261118044530-a14766fe79d2
 	github.com/gin-contrib/cors v1.6.0
@@ -24,7 +25,6 @@ require (
 require (
 	github.com/aead/cmac v0.0.0-20160719120800-7af84192f0b1 // indirect
 	github.com/davecgh/go-spew v1.1.1 // indirect
-	github.com/free5gc/nas v1.2.4-0.20260707083822-348faf940c55 // indirect
 	github.com/free5gc/ngap v1.1.4-0.20260707055048-c26215fe47ef // indirect
 	github.com/pmezard/go-difflib v1.0.0 // indirect
 	github.com/russross/blackfriday/v2 v2.1.0 // indirect

@@ -237,6 +237,8 @@ func NewUeContext(Supi string) (*UeContext, error) {
 		newUeContext.SmPolicyData = make(map[string]*UeSmPolicyData)
 		newUeContext.AMPolicyData = make(map[string]*UeAMPolicyData)
 		newUeContext.PolAssociationIDGenerator = 1
+		newUeContext.UEPolicyData = make(map[string]*UeUEPolicyData)
+		newUeContext.UEPolicyAssociationIDGenerator = 1
 		newUeContext.AppSessionIDGenerator = idgenerator.NewGenerator(1, math.MaxInt64)
 		newUeContext.Supi = Supi
 		return newUeContext, nil
