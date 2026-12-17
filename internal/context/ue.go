@@ -25,6 +25,12 @@ type UeContext struct {
 	PolAssociationIDGenerator uint32
 	AMPolicyData              map[string]*UeAMPolicyData // use PolAssoId(ue.Supi-numPolId) as key
 
+	// guards UEPolicyAssociationIDGenerator and UEPolicyData: concurrent Create/Read/Delete
+	// requests for the same UE run on separate goroutines (gin handles requests concurrently).
+	UEPolicyMu                     sync.Mutex
+	UEPolicyAssociationIDGenerator uint32
+	UEPolicyData                   map[string]*UeUEPolicyData // use PolAssoId(ue.Supi-numPolId) as key
+
 	// Udr Ref
 	UdrUri string
 	// SMPolicy
@@ -141,6 +147,60 @@ func (ue *UeContext) NewUeAMPolicyData(
 	}
 	ue.AMPolicyData[assolId].Pras = make(map[string]models.PresenceInfo)
 	return ue.AMPolicyData[assolId]
+}
+
+type UeUEPolicyData struct {
+	PolAssoId       string
+	AccessType      models.AccessType
+	NotificationUri string
+	ServingPlmn     *models.PlmnIdNid
+	Guami           *models.Guami
+	ServiceName     models.Nrf_NFMgmt_ServiceName
+	RatType         models.RatType
+	// the encoded TS 24.526 UE Policy container delivered to the UE
+	UePolicy []byte
+	// Corresponding UE
+	PcfUe *UeContext
+}
+
+// NewUeUEPolicyData allocates the next PolAssoId (ue.Supi-numPolId), creates the associated
+// UeUEPolicyData, and inserts it into ue.UEPolicyData, all under ue.UEPolicyMu so the
+// allocate-then-insert sequence is atomic across concurrent requests for the same UE.
+func (ue *UeContext) NewUeUEPolicyData(
+	req models.Pcf_UEPolCtrl_PolicyAssociationRequest,
+) (data *UeUEPolicyData, assolId string) {
+	ue.UEPolicyMu.Lock()
+	defer ue.UEPolicyMu.Unlock()
+
+	assolId = fmt.Sprintf("%s-%d", ue.Supi, ue.UEPolicyAssociationIDGenerator)
+	ue.UEPolicyAssociationIDGenerator++
+
+	data = &UeUEPolicyData{
+		PolAssoId:       assolId,
+		AccessType:      req.AccessType,
+		NotificationUri: req.NotificationUri,
+		ServingPlmn:     req.ServingPlmn,
+		Guami:           req.Guami,
+		ServiceName:     req.ServiceName,
+		RatType:         req.RatType,
+		PcfUe:           ue,
+	}
+	ue.UEPolicyData[assolId] = data
+	return data, assolId
+}
+
+// GetUeUEPolicyData returns the UeUEPolicyData for assolId, or nil if it does not exist.
+func (ue *UeContext) GetUeUEPolicyData(assolId string) *UeUEPolicyData {
+	ue.UEPolicyMu.Lock()
+	defer ue.UEPolicyMu.Unlock()
+	return ue.UEPolicyData[assolId]
+}
+
+// DeleteUeUEPolicyData removes the UeUEPolicyData for assolId, if present.
+func (ue *UeContext) DeleteUeUEPolicyData(assolId string) {
+	ue.UEPolicyMu.Lock()
+	defer ue.UEPolicyMu.Unlock()
+	delete(ue.UEPolicyData, assolId)
 }
 
 // returns UeSmPolicyData and insert related info to Ue with smPolId
