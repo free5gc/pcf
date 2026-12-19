@@ -660,11 +660,35 @@ func (p *Processor) HandleUpdateSmPolicyContextRequest(
 		c.JSON(int(problemDetail.Status), problemDetail)
 		return
 	}
-	smPolicyDecision := smPolicy.PolicyDecision
-	smPolicyContext := smPolicy.PolicyContext
+	// The policy control request triggers are handled on a copy of the SM policy, applied only once
+	// the whole request is accepted: a rejected request leaves the SM policy unchanged and notifies
+	// no AF of its triggers (subclause 4.2.4.2 in TS29512).
+	smPolicy.ReportsMu.Lock()
+	reportsLocked := true
+	defer func() {
+		if reportsLocked {
+			smPolicy.ReportsMu.Unlock()
+		}
+	}()
+	staged := smPolicy.StageUpdate()
+	// reject answers the request with problemDetail, the SM policy unchanged. The PCC rule reports
+	// are handled all the same: they report what the SMF enforces, which the rejection does not
+	// change (subclause 4.2.4.15 in TS29512).
+	reject := func(problemDetail models.ProblemDetails) {
+		logger.SmPolicyLog.Warn(problemDetail.Detail)
+		reportsLocked = false
+		smPolicy.ReportsMu.Unlock()
+		if len(request.RuleReports) != 0 {
+			p.handleRuleReports(smPolicy, models.Pcf_PolAuth_EventsNotification{}, nil, request.RuleReports, false)()
+		}
+		c.Set(sbi.IN_PB_DETAILS_CTX_STR, problemDetail.Cause)
+		c.JSON(int(problemDetail.Status), problemDetail)
+	}
+	smPolicyDecision := staged.PolicyDecision
+	smPolicyContext := staged.PolicyContext
 	errCause := ""
 	// The response carries only the policies updated by this request (subclause 4.2.4.2 in TS29512)
-	decisionBefore, snapshotErr := snapshotSmPolicyDecision(smPolicyDecision)
+	decisionBefore, snapshotErr := snapshotSmPolicyDecision(smPolicy.PolicyDecision)
 	if snapshotErr != nil {
 		logger.SmPolicyLog.Warnf("SM policy decision snapshot failed, the whole decision is returned: %v", snapshotErr)
 	}
@@ -703,12 +727,12 @@ func (p *Processor) HandleUpdateSmPolicyContextRequest(
 					break
 				}
 				// TODO: Packet Filters are covered by outstanding pcc rule
-				id := smPolicy.PccRuleIdGenerator
+				id := staged.PccRuleIdGenerator
 				infos := util.ConvertPacketInfoToFlowInformation(req.PackFiltInfo)
 				// Set PackFiltId
 				for i := range infos {
-					infos[i].PackFiltId = util.GetPackFiltId(smPolicy.PackFiltIdGenerator)
-					smPolicy.PackFiltIdGenerator++
+					infos[i].PackFiltId = util.GetPackFiltId(staged.PackFiltIdGenerator)
+					staged.PackFiltIdGenerator++
 				}
 				pccRule := util.CreatePccRule(id, req.Precedence, infos, "")
 				// Add Traffic control Data
@@ -718,34 +742,31 @@ func (p *Processor) HandleUpdateSmPolicyContextRequest(
 				// TODO: Set MBR
 				var err error
 				// Set GBR
-				qosData.GbrDl, qosData.GbrUl, err = smPolicy.DecreaseRemainGBR(req.ReqQos)
+				qosData.GbrDl, qosData.GbrUl, err = staged.DecreaseRemainGBR(req.ReqQos)
 				if err != nil {
-					problemDetail := util.GetProblemDetail(err.Error(), util.ERROR_TRAFFIC_MAPPING_INFO_REJECTED)
-					logger.SmPolicyLog.Warn(problemDetail.Detail)
-					c.Set(sbi.IN_PB_DETAILS_CTX_STR, problemDetail.Cause)
-					c.JSON(int(problemDetail.Status), problemDetail)
+					reject(util.GetProblemDetail(err.Error(), util.ERROR_TRAFFIC_MAPPING_INFO_REJECTED))
 					return
 				}
-				if qosData.GbrDl != "" && smPolicy.RemainGbrDL != nil {
+				if qosData.GbrDl != "" && staged.RemainGbrDL != nil {
 					logger.SmPolicyLog.Tracef("SM Policy Dnn[%s] Data Aggregate decrease %s and then DL GBR remain[%.2f Kbps]",
-						smPolicyContext.Dnn, qosData.GbrDl, *smPolicy.RemainGbrDL)
+						smPolicyContext.Dnn, qosData.GbrDl, *staged.RemainGbrDL)
 				}
-				if qosData.GbrUl != "" && smPolicy.RemainGbrUL != nil {
+				if qosData.GbrUl != "" && staged.RemainGbrUL != nil {
 					logger.SmPolicyLog.Tracef("SM Policy Dnn[%s] Data Aggregate decrease %s and then UL GBR remain[%.2f Kbps]",
-						smPolicyContext.Dnn, qosData.GbrUl, *smPolicy.RemainGbrUL)
+						smPolicyContext.Dnn, qosData.GbrUl, *staged.RemainGbrUL)
 				}
 				util.SetPccRuleRelatedData(smPolicyDecision, pccRule, tcData, &qosData, nil, nil)
 				// link Packet filters to PccRule
 				for _, info := range infos {
-					smPolicy.PackFiltMapToPccRuleId[info.PackFiltId] = pccRule.PccRuleId
+					staged.PackFiltMapToPccRuleId[info.PackFiltId] = pccRule.PccRuleId
 				}
-				smPolicy.PccRuleIdGenerator++
+				staged.PccRuleIdGenerator++
 			case models.Pcf_SMPolCtrl_RuleOperation_DELETE_PCC_RULE:
 				if req.PccRuleId == "" {
 					errCause = "Parameter Erroneous/Missing in Create Pcc Rule"
 					break
 				}
-				err := smPolicy.RemovePccRule(req.PccRuleId, nil)
+				err := staged.RemovePccRule(req.PccRuleId, nil)
 				if err != nil {
 					errCause = err.Error()
 				}
@@ -765,27 +786,23 @@ func (p *Processor) HandleUpdateSmPolicyContextRequest(
 					if req.ReqQos != nil && len(rule.RefQosData) != 0 {
 						qosId := rule.RefQosData[0]
 						if qosData, exist := smPolicyDecision.QosDecs[qosId]; exist {
-							origUl, origDl := smPolicy.IncreaseRemainGBR(qosId)
-							gbrDl, gbrUl, err := smPolicy.DecreaseRemainGBR(req.ReqQos)
+							staged.IncreaseRemainGBR(qosId)
+							gbrDl, gbrUl, err := staged.DecreaseRemainGBR(req.ReqQos)
 							if err != nil {
-								smPolicy.RemainGbrDL = origDl
-								smPolicy.RemainGbrUL = origUl
-								problemDetail := util.GetProblemDetail(err.Error(), util.ERROR_TRAFFIC_MAPPING_INFO_REJECTED)
-								logger.SmPolicyLog.Warn(problemDetail.Detail)
-								c.Set(sbi.IN_PB_DETAILS_CTX_STR, problemDetail.Cause)
-								c.JSON(int(problemDetail.Status), problemDetail)
+								// The staged SM policy is discarded, the remaining GBR included
+								reject(util.GetProblemDetail(err.Error(), util.ERROR_TRAFFIC_MAPPING_INFO_REJECTED))
 								return
 							}
 							qosData.Var5qi = req.ReqQos.Var5qi
 							qosData.GbrDl = gbrDl
 							qosData.GbrUl = gbrUl
-							if qosData.GbrDl != "" && smPolicy.RemainGbrDL != nil {
+							if qosData.GbrDl != "" && staged.RemainGbrDL != nil {
 								logger.SmPolicyLog.Tracef("SM Policy Dnn[%s] Data Aggregate decrease %s and then DL GBR remain[%.2f Kbps]",
-									smPolicyContext.Dnn, qosData.GbrDl, *smPolicy.RemainGbrDL)
+									smPolicyContext.Dnn, qosData.GbrDl, *staged.RemainGbrDL)
 							}
-							if qosData.GbrUl != "" && smPolicy.RemainGbrUL != nil {
+							if qosData.GbrUl != "" && staged.RemainGbrUL != nil {
 								logger.SmPolicyLog.Tracef("SM Policy Dnn[%s] Data Aggregate decrease %s and then UL GBR remain[%.2f Kbps]",
-									smPolicyContext.Dnn, qosData.GbrUl, *smPolicy.RemainGbrUL)
+									smPolicyContext.Dnn, qosData.GbrUl, *staged.RemainGbrUL)
 							}
 							smPolicyDecision.QosDecs[qosId] = qosData
 						} else {
@@ -798,27 +815,27 @@ func (p *Processor) HandleUpdateSmPolicyContextRequest(
 					case models.Pcf_SMPolCtrl_RuleOperation_MODIFY_PCC_RULE_AND_ADD_PACKET_FILTERS:
 						// Set PackFiltId
 						for i := range infos {
-							infos[i].PackFiltId = util.GetPackFiltId(smPolicy.PackFiltIdGenerator)
-							smPolicy.PackFiltMapToPccRuleId[infos[i].PackFiltId] = req.PccRuleId
-							smPolicy.PackFiltIdGenerator++
+							infos[i].PackFiltId = util.GetPackFiltId(staged.PackFiltIdGenerator)
+							staged.PackFiltMapToPccRuleId[infos[i].PackFiltId] = req.PccRuleId
+							staged.PackFiltIdGenerator++
 						}
 						rule.FlowInfos = append(rule.FlowInfos, infos...)
 					case models.Pcf_SMPolCtrl_RuleOperation_MODIFY_PCC_RULE_AND_REPLACE_PACKET_FILTERS:
 						// Replace all Packet Filters
 						for _, info := range rule.FlowInfos {
-							delete(smPolicy.PackFiltMapToPccRuleId, info.PackFiltId)
+							delete(staged.PackFiltMapToPccRuleId, info.PackFiltId)
 						}
 						// Set PackFiltId
 						for i := range infos {
-							infos[i].PackFiltId = util.GetPackFiltId(smPolicy.PackFiltIdGenerator)
-							smPolicy.PackFiltMapToPccRuleId[infos[i].PackFiltId] = req.PccRuleId
-							smPolicy.PackFiltIdGenerator++
+							infos[i].PackFiltId = util.GetPackFiltId(staged.PackFiltIdGenerator)
+							staged.PackFiltMapToPccRuleId[infos[i].PackFiltId] = req.PccRuleId
+							staged.PackFiltIdGenerator++
 						}
 						rule.FlowInfos = infos
 					case models.Pcf_SMPolCtrl_RuleOperation_MODIFY_PCC_RULE_AND_DELETE_PACKET_FILTERS:
 						removeId := make(map[string]bool)
 						for _, info := range infos {
-							delete(smPolicy.PackFiltMapToPccRuleId, info.PackFiltId)
+							delete(staged.PackFiltMapToPccRuleId, info.PackFiltId)
 							removeId[info.PackFiltId] = true
 						}
 						result := []models.Pcf_SMPolCtrl_FlowInformation{}
@@ -1023,6 +1040,15 @@ func (p *Processor) HandleUpdateSmPolicyContextRequest(
 		}
 	}
 
+	// Rejected before any trigger is applied or notified to the AFs
+	if errCause != "" {
+		reject(util.GetProblemDetail(errCause, util.ERROR_TRIGGER_EVENT))
+		return
+	}
+	smPolicy.CommitUpdate(staged)
+	reportsLocked = false
+	smPolicy.ReportsMu.Unlock()
+
 	// PCC Rule Error Report (subclause 4.2.4.15 in TS29512), notified with the other AF events; an
 	// access network information report answers its request (subclause 4.2.4.9 in TS29512).
 	resumeDeletions := p.handleRuleReports(smPolicy, afEventsNotification, request.AccuUsageReports,
@@ -1031,14 +1057,6 @@ func (p *Processor) HandleUpdateSmPolicyContextRequest(
 	// Resume deletions waiting for access network information once this request is answered,
 	// as they go on modifying the SM policy.
 	defer resumeDeletions()
-
-	if errCause != "" {
-		problemDetail := util.GetProblemDetail(errCause, util.ERROR_TRIGGER_EVENT)
-		logger.SmPolicyLog.Warn(errCause)
-		c.Set(sbi.IN_PB_DETAILS_CTX_STR, problemDetail.Cause)
-		c.JSON(int(problemDetail.Status), problemDetail)
-		return
-	}
 
 	// Update PCF binding in BSF if binding ID exists and context has relevant changes
 	if smPolicy.BsfBindingId != "" {
@@ -1052,14 +1070,14 @@ func (p *Processor) HandleUpdateSmPolicyContextRequest(
 
 	logger.SmPolicyLog.Tracef("SMPolicy smPolicyID[%s] Update", smPolicyId)
 	if snapshotErr == nil {
-		updated, err := updatedSmPolicyDecision(decisionBefore, smPolicyDecision)
+		updated, err := updatedSmPolicyDecision(decisionBefore, smPolicy.PolicyDecision)
 		if err == nil {
 			c.Data(http.StatusOK, "application/json", updated)
 			return
 		}
 		logger.SmPolicyLog.Warnf("SM policy decision update failed, the whole decision is returned: %v", err)
 	}
-	c.JSON(http.StatusOK, smPolicyDecision)
+	c.JSON(http.StatusOK, smPolicy.PolicyDecision)
 }
 
 // appSessionNotification is an event notification to send to the AF of an AF session.
