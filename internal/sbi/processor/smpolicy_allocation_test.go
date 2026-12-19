@@ -190,6 +190,7 @@ func TestCreateSmPolicyInfluenceLookupFailure(t *testing.T) {
 			mt.AddMockResponses(mockFind(qosFlowDataColl), mockFind(flowRuleDataColl), mockFind(chargingDataColl))
 			response := httptest.NewRecorder()
 			c, _ := gin.CreateTestContext(response)
+			c.Request = httptest.NewRequestWithContext(mt.T.Context(), http.MethodPost, "/sm-policies", nil)
 			p.HandleCreateSmPolicyRequest(c, request)
 			assertProblem(mt.T, response, http.StatusInternalServerError, "SYSTEM_FAILURE")
 			if response.Header().Get("Location") != "" || response.Header().Get("Content-Type") != "application/problem+json" {
