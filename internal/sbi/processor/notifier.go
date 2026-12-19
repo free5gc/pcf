@@ -65,6 +65,16 @@ func (p *Processor) HandleInfluenceDataUpdateNotify(
 	}
 	storedPolicy.InfluenceDataMu.Lock()
 	defer storedPolicy.InfluenceDataMu.Unlock()
+	// The policy is staged and committed under ReportsMu, as for an SM policy update, so that
+	// neither commits over the changes of the other. It is released before the SMF is notified,
+	// which may be waiting for an SM policy update to be answered.
+	storedPolicy.ReportsMu.Lock()
+	policyLocked := true
+	defer func() {
+		if policyLocked {
+			storedPolicy.ReportsMu.Unlock()
+		}
+	}()
 
 	// Commit the routing policy only after the entire notification batch succeeds.
 	smPolicy := &pcf_context.UeSmPolicyData{
@@ -190,13 +200,16 @@ func (p *Processor) HandleInfluenceDataUpdateNotify(
 	storedPolicy.PccRuleIdGenerator = smPolicy.PccRuleIdGenerator
 	storedPolicy.ChargingIdGenerator = smPolicy.ChargingIdGenerator
 	storedPolicy.TrafficInfluence = smPolicy.TrafficInfluence
+	notificationUri := storedPolicy.PolicyContext.NotificationUri
+	policyLocked = false
+	storedPolicy.ReportsMu.Unlock()
 	smPolicyNotification := models.Pcf_SMPolCtrl_SmPolicyNotification{
 		ResourceUri:      util.GetResourceUri(models.Nrf_NFMgmt_ServiceName_NPCF_SMPOLICYCONTROL, smPolicyID),
 		SmPolicyDecision: decision,
 	}
 	if len(decision.PccRules) != 0 || len(decision.TraffContDecs) != 0 ||
 		len(decision.QosDecs) != 0 || len(decision.ChgDecs) != 0 {
-		p.SendSMPolicyUpdateNotification(smPolicy.PolicyContext.NotificationUri, &smPolicyNotification)
+		p.SendSMPolicyUpdateNotification(notificationUri, &smPolicyNotification)
 	}
 	c.Status(http.StatusNoContent)
 }

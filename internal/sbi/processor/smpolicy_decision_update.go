@@ -3,6 +3,7 @@ package processor
 import (
 	"bytes"
 	"encoding/json"
+	"maps"
 	"reflect"
 	"strings"
 
@@ -46,6 +47,11 @@ func snapshotSmPolicyDecision(
 		return nil, err
 	}
 	return snapshot, nil
+}
+
+// equal reports whether the SM policy decisions of snapshot and other are the same.
+func (snapshot smPolicyDecisionSnapshot) equal(other smPolicyDecisionSnapshot) bool {
+	return maps.EqualFunc(snapshot, other, func(a, b json.RawMessage) bool { return bytes.Equal(a, b) })
 }
 
 // nullableAttributes are the SmPolicyDecision attributes, other than the maps, that are nullable:
