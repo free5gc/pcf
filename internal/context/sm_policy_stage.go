@@ -42,10 +42,21 @@ func (policy *UeSmPolicyData) StageUpdate() *UeSmPolicyData {
 	return staged
 }
 
-// CommitUpdate applies to the SM policy the copy staged by StageUpdate, and removes the references
-// of its AF sessions to the PCC rules removed from the copy. The policy context and the policy
-// decision are updated in place, as they are referred to elsewhere.
-func (policy *UeSmPolicyData) CommitUpdate(staged *UeSmPolicyData) {
+// CommitUpdate applies to the SM policy the copy staged by StageUpdate. The policy context is
+// updated in place, as it is referred to elsewhere.
+//
+// The rest is applied only when the update changed the policy decision (decisionChanged), which
+// the PCC rules, packet filters, remaining GBR and traffic influence state change with: the policy
+// decision is updated in place, the references of the AF sessions to the PCC rules removed from
+// the copy are removed, and the identifier generators never go back, as other procedures allocate
+// identifiers from them too.
+func (policy *UeSmPolicyData) CommitUpdate(staged *UeSmPolicyData, decisionChanged bool) {
+	if policy.PolicyContext != nil && staged.PolicyContext != nil {
+		*policy.PolicyContext = *staged.PolicyContext
+	}
+	if !decisionChanged {
+		return
+	}
 	if policy.PolicyDecision != nil && staged.PolicyDecision != nil {
 		for pccRuleId := range policy.PolicyDecision.PccRules {
 			if _, kept := staged.PolicyDecision.PccRules[pccRuleId]; !kept {
@@ -54,12 +65,9 @@ func (policy *UeSmPolicyData) CommitUpdate(staged *UeSmPolicyData) {
 		}
 		*policy.PolicyDecision = *staged.PolicyDecision
 	}
-	if policy.PolicyContext != nil && staged.PolicyContext != nil {
-		*policy.PolicyContext = *staged.PolicyContext
-	}
-	policy.PackFiltIdGenerator = staged.PackFiltIdGenerator
-	policy.PccRuleIdGenerator = staged.PccRuleIdGenerator
-	policy.ChargingIdGenerator = staged.ChargingIdGenerator
+	policy.PackFiltIdGenerator = max(policy.PackFiltIdGenerator, staged.PackFiltIdGenerator)
+	policy.PccRuleIdGenerator = max(policy.PccRuleIdGenerator, staged.PccRuleIdGenerator)
+	policy.ChargingIdGenerator = max(policy.ChargingIdGenerator, staged.ChargingIdGenerator)
 	policy.PackFiltMapToPccRuleId = staged.PackFiltMapToPccRuleId
 	policy.RemainGbrUL = staged.RemainGbrUL
 	policy.RemainGbrDL = staged.RemainGbrDL

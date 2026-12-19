@@ -2,6 +2,7 @@ package processor
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"slices"
@@ -662,7 +663,8 @@ func (p *Processor) HandleUpdateSmPolicyContextRequest(
 	}
 	// The policy control request triggers are handled on a copy of the SM policy, applied only once
 	// the whole request is accepted: a rejected request leaves the SM policy unchanged and notifies
-	// no AF of its triggers (subclause 4.2.4.2 in TS29512).
+	// no AF of its triggers (subclause 4.2.4.2 in TS29512). ReportsMu keeps the influence data
+	// notifications and the reports of the SMF from changing the SM policy in the meantime.
 	smPolicy.ReportsMu.Lock()
 	reportsLocked := true
 	defer func() {
@@ -1045,7 +1047,14 @@ func (p *Processor) HandleUpdateSmPolicyContextRequest(
 		reject(util.GetProblemDetail(errCause, util.ERROR_TRIGGER_EVENT))
 		return
 	}
-	smPolicy.CommitUpdate(staged)
+	// Unless the triggers changed the policy decision, it is left as it is now
+	decisionChanged := true
+	if snapshotErr == nil {
+		if after, err := snapshotSmPolicyDecision(staged.PolicyDecision); err == nil {
+			decisionChanged = !decisionBefore.equal(after)
+		}
+	}
+	smPolicy.CommitUpdate(staged, decisionChanged)
 	reportsLocked = false
 	smPolicy.ReportsMu.Unlock()
 
@@ -1069,15 +1078,36 @@ func (p *Processor) HandleUpdateSmPolicyContextRequest(
 	}
 
 	logger.SmPolicyLog.Tracef("SMPolicy smPolicyID[%s] Update", smPolicyId)
+	// Encoded under ReportsMu, as the influence data notifications may be changing the policy
+	smPolicy.ReportsMu.Lock()
+	body, err := encodeUpdatedSmPolicyDecision(decisionBefore, snapshotErr, smPolicy.PolicyDecision)
+	smPolicy.ReportsMu.Unlock()
+	if err != nil {
+		logger.SmPolicyLog.Errorf("SM policy decision encoding failed: %v", err)
+		problemDetail := models.ProblemDetails{
+			Status: http.StatusInternalServerError, Cause: "SYSTEM_FAILURE", Detail: err.Error(),
+		}
+		c.Set(sbi.IN_PB_DETAILS_CTX_STR, problemDetail.Cause)
+		c.JSON(http.StatusInternalServerError, problemDetail)
+		return
+	}
+	c.Data(http.StatusOK, "application/json", body)
+}
+
+// encodeUpdatedSmPolicyDecision returns the policies of decision updated since before was taken
+// (subclause 4.2.4.2 in TS29512), or the whole decision if before could not be taken (snapshotErr)
+// or compared.
+func encodeUpdatedSmPolicyDecision(before smPolicyDecisionSnapshot, snapshotErr error,
+	decision *models.Pcf_SMPolCtrl_SmPolicyDecision,
+) ([]byte, error) {
 	if snapshotErr == nil {
-		updated, err := updatedSmPolicyDecision(decisionBefore, smPolicy.PolicyDecision)
+		updated, err := updatedSmPolicyDecision(before, decision)
 		if err == nil {
-			c.Data(http.StatusOK, "application/json", updated)
-			return
+			return updated, nil
 		}
 		logger.SmPolicyLog.Warnf("SM policy decision update failed, the whole decision is returned: %v", err)
 	}
-	c.JSON(http.StatusOK, smPolicy.PolicyDecision)
+	return json.Marshal(decision)
 }
 
 // appSessionNotification is an event notification to send to the AF of an AF session.

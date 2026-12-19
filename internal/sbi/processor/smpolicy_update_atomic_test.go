@@ -4,7 +4,9 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/gin-gonic/gin"
 	"github.com/h2non/gock"
@@ -292,4 +294,122 @@ func TestUpdateSmPolicyRejectedTriggersRuleReportsHandled(t *testing.T) {
 	}}, af.notification.FailedResourcAllocReports)
 	require.NotContains(t, smPolicy.PolicyDecision.PccRules, ruleReportPccRule)
 	require.Empty(t, appSession.PccRuleIdMapToCompId)
+}
+
+// An influence data notification removing PCC rules while an SM policy update is staged waits for
+// the update to be committed: the update does not restore the removed PCC rules.
+func TestInfluenceNotificationWaitsForStagedSmPolicyUpdate(t *testing.T) {
+	processor, policy := newTrafficInfluenceTestProcessor(t)
+	removed := trafficInfluenceGeneratedIDs(policy, "first")
+	require.NotEmpty(t, removed)
+
+	// An SM policy update between staging and commit, as in HandleUpdateSmPolicyContextRequest
+	policy.ReportsMu.Lock()
+	staged := policy.StageUpdate()
+
+	notified := make(chan int)
+	go func() {
+		response := httptest.NewRecorder()
+		ctx, _ := gin.CreateTestContext(response)
+		processor.HandleInfluenceDataUpdateNotify(ctx, "imsi-test", "1",
+			[]models.Udr_DR_TrafficInfluDataNotif{{ResUri: "/influenceData/first"}})
+		ctx.Writer.WriteHeaderNow()
+		notified <- response.Code
+	}()
+	select {
+	case <-notified:
+		t.Fatal("the influence data notification did not wait for the staged SM policy update")
+	case <-time.After(100 * time.Millisecond):
+	}
+
+	policy.CommitUpdate(staged, true)
+	policy.ReportsMu.Unlock()
+	select {
+	case code := <-notified:
+		require.Equal(t, http.StatusNoContent, code)
+	case <-time.After(2 * time.Second):
+		t.Fatal("the influence data notification is blocked after the SM policy update")
+	}
+	for _, id := range removed {
+		require.NotContains(t, policy.PolicyDecision.PccRules, id)
+	}
+	require.Empty(t, trafficInfluenceGeneratedIDs(policy, "first"))
+}
+
+// An SM policy update and an influence data notification handled concurrently both take effect,
+// whichever is committed first. Run with -race.
+func TestSmPolicyUpdateConcurrentWithInfluenceNotification(t *testing.T) {
+	newAmbr := models.Ambr{Uplink: "200 Mbps", Downlink: "200 Mbps"}
+	for range 50 {
+		processor, policy := newTrafficInfluenceTestProcessor(t)
+		policy.PolicyContext.PduSessionId = 1
+		policy.PolicyDecision.SessRules = map[string]*models.Pcf_SMPolCtrl_SessionRule{
+			"SessRuleId-1": {
+				SessRuleId:   "SessRuleId-1",
+				AuthSessAmbr: &models.Ambr{Uplink: "100 Mbps", Downlink: "100 Mbps"},
+			},
+		}
+		removed := trafficInfluenceGeneratedIDs(policy, "first")
+
+		var wg sync.WaitGroup
+		var updateCode, notifyCode int
+		start := make(chan struct{})
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			<-start
+			w := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(w)
+			processor.HandleUpdateSmPolicyContextRequest(c, "imsi-test-1",
+				models.Pcf_SMPolCtrl_SmPolicyUpdateContextData{
+					RepPolicyCtrlReqTriggers: []models.Pcf_SMPolCtrl_PolicyControlRequestTrigger{
+						models.Pcf_SMPolCtrl_PolicyControlRequestTrigger_SE_AMBR_CH,
+					},
+					SubsSessAmbr: &newAmbr,
+				})
+			updateCode = w.Code
+		}()
+		go func() {
+			defer wg.Done()
+			<-start
+			w := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(w)
+			processor.HandleInfluenceDataUpdateNotify(c, "imsi-test", "1",
+				[]models.Udr_DR_TrafficInfluDataNotif{{ResUri: "/influenceData/first"}})
+			c.Writer.WriteHeaderNow()
+			notifyCode = w.Code
+		}()
+		close(start)
+		wg.Wait()
+
+		require.Equal(t, http.StatusOK, updateCode)
+		require.Equal(t, http.StatusNoContent, notifyCode)
+		require.Equal(t, newAmbr, *policy.PolicyDecision.SessRules["SessRuleId-1"].AuthSessAmbr)
+		for _, id := range removed {
+			require.NotContains(t, policy.PolicyDecision.PccRules, id)
+		}
+	}
+}
+
+// An update that does not change the policy decision leaves it as it is now, changes made
+// meanwhile included; one that changes it never takes the identifier generators back.
+func TestCommitUpdateKeepsConcurrentChanges(t *testing.T) {
+	_, policy := newTrafficInfluenceTestProcessor(t)
+	staged := policy.StageUpdate()
+	staged.PolicyContext.UeTimeZone = "+08:00"
+
+	// Changes made meanwhile by another procedure
+	added := &models.Pcf_SMPolCtrl_PccRule{PccRuleId: "PccRuleId-99"}
+	policy.PolicyDecision.PccRules[added.PccRuleId] = added
+	policy.PccRuleIdGenerator += 5
+	generator := policy.PccRuleIdGenerator
+
+	policy.CommitUpdate(staged, false)
+	require.Equal(t, "+08:00", policy.PolicyContext.UeTimeZone)
+	require.Same(t, added, policy.PolicyDecision.PccRules[added.PccRuleId])
+	require.Equal(t, generator, policy.PccRuleIdGenerator)
+
+	staged.PccRuleIdGenerator++
+	policy.CommitUpdate(staged, true)
+	require.Equal(t, generator, policy.PccRuleIdGenerator, "an identifier generator went back")
 }
