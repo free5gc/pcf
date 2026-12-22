@@ -190,8 +190,12 @@ func (p *Processor) HandleCreateSmPolicyRequest(
 	}
 	defQos := request.SubsDefQos
 	if defQos != nil {
+		var5qi := defQos.Var5qi
+		if isNtnSlice(request.SliceInfo, request.Dnn) {
+			var5qi = ntnDefault5Qi
+		}
 		sessRule.AuthDefQos = &models.Pcf_SMPolCtrl_AuthorizedDefaultQos{
-			Var5qi:        defQos.Var5qi,
+			Var5qi:        var5qi,
 			Arp:           defQos.Arp,
 			PriorityLevel: defQos.PriorityLevel,
 			// AverWindow
