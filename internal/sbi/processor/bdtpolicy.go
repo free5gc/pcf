@@ -206,6 +206,11 @@ func (p *Processor) HandleCreateBDTPolicyContextRequest(
 	if bdtData != nil {
 		// found
 		// modify policy according to new request
+		if bdtData.TransPolicy == nil {
+			// The transfer policy is optional in the UDR BDT data, so fall back to
+			// the default policy used for new records instead of dereferencing nil.
+			bdtData.TransPolicy = getDefaultTransferPolicy(1, *copiedBdtReqData.DesTimeInt)
+		}
 		bdtData.TransPolicy.RecTimeInt = copiedBdtReqData.DesTimeInt
 	} else {
 		// use default bdt policy, TODO: decide bdt transfer data policy
