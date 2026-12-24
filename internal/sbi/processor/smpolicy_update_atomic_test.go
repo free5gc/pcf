@@ -413,3 +413,50 @@ func TestCommitUpdateKeepsConcurrentChanges(t *testing.T) {
 	policy.CommitUpdate(staged, true)
 	require.Equal(t, generator, policy.PccRuleIdGenerator, "an identifier generator went back")
 }
+
+// An SM policy update of the SMF and a media update of the AF handled concurrently both take
+// effect, whichever is committed first. Run with -race.
+func TestSmPolicyUpdateConcurrentWithMediaUpdate(t *testing.T) {
+	newAmbr := models.Ambr{Uplink: "200 Mbps", Downlink: "200 Mbps"}
+	for range 50 {
+		p, policy, appSession := newUpdateAtomicTestSession(t)
+		appSession.RelatedPccRuleIds = nil
+		appSession.Events = nil
+
+		var updateCode, mediaCode int
+		var wg sync.WaitGroup
+		start := make(chan struct{})
+		wg.Go(func() {
+			<-start
+			updateCode = updateSmPolicy(p, models.Pcf_SMPolCtrl_SmPolicyUpdateContextData{
+				RepPolicyCtrlReqTriggers: []models.Pcf_SMPolCtrl_PolicyControlRequestTrigger{
+					models.Pcf_SMPolCtrl_PolicyControlRequestTrigger_SE_AMBR_CH,
+				},
+				SubsSessAmbr: &newAmbr,
+			}).Code
+		})
+		wg.Go(func() {
+			w := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(w)
+			<-start
+			p.HandleModAppSessionContext(c, aniTestAppSessionID, models.Pcf_PolAuth_AppSessionContextUpdateData{
+				MedComponents: map[string]*models.Pcf_PolAuth_MediaComponentRm{"1": {
+					MedCompN: 1, MedType: models.Pcf_PolAuth_MediaType_DATA,
+					MedSubComps: map[string]*models.Pcf_PolAuth_MediaSubComponentRm{
+						"1": {FNum: 1, FDescs: []string{"permit in 17 from 10.60.0.1 to 10.100.200.50 5201"}},
+					},
+				}},
+			})
+			mediaCode = w.Code
+		})
+		close(start)
+		wg.Wait()
+
+		require.Equal(t, http.StatusOK, updateCode)
+		require.Equal(t, http.StatusOK, mediaCode)
+		require.Equal(t, newAmbr, *policy.PolicyDecision.SessRules["SessRuleId-1"].AuthSessAmbr)
+		require.Contains(t, policy.PolicyDecision.PccRules, "PccRuleId-1")
+		require.NotEmpty(t, appSession.RelatedPccRuleIds["1-1"])
+		require.Contains(t, policy.PolicyDecision.PccRules, appSession.RelatedPccRuleIds["1-1"])
+	}
+}

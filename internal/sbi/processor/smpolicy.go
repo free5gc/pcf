@@ -8,6 +8,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/gin-gonic/gin"
 	"go.mongodb.org/mongo-driver/bson"
@@ -663,23 +664,20 @@ func (p *Processor) HandleUpdateSmPolicyContextRequest(
 	}
 	// The policy control request triggers are handled on a copy of the SM policy, applied only once
 	// the whole request is accepted: a rejected request leaves the SM policy unchanged and notifies
-	// no AF of its triggers (subclause 4.2.4.2 in TS29512). ReportsMu keeps the influence data
-	// notifications and the reports of the SMF from changing the SM policy in the meantime.
+	// no AF of its triggers (subclause 4.2.4.2 in TS29512). ReportsMu keeps the N5 media updates, the
+	// influence data notifications and the reports of the SMF from changing the SM policy in the
+	// meantime.
 	smPolicy.ReportsMu.Lock()
-	reportsLocked := true
-	defer func() {
-		if reportsLocked {
-			smPolicy.ReportsMu.Unlock()
-		}
-	}()
+	unlock := sync.OnceFunc(smPolicy.ReportsMu.Unlock)
+	defer unlock()
 	staged := smPolicy.StageUpdate()
 	// reject answers the request with problemDetail, the SM policy unchanged. The PCC rule reports
 	// are handled all the same: they report what the SMF enforces, which the rejection does not
 	// change (subclause 4.2.4.15 in TS29512).
 	reject := func(problemDetail models.ProblemDetails) {
 		logger.SmPolicyLog.Warn(problemDetail.Detail)
-		reportsLocked = false
-		smPolicy.ReportsMu.Unlock()
+		// handleRuleReports acquires ReportsMu itself and can notify AFs.
+		unlock()
 		if len(request.RuleReports) != 0 {
 			p.handleRuleReports(smPolicy, models.Pcf_PolAuth_EventsNotification{}, nil, request.RuleReports, false)()
 		}
@@ -1055,8 +1053,8 @@ func (p *Processor) HandleUpdateSmPolicyContextRequest(
 		}
 	}
 	smPolicy.CommitUpdate(staged, decisionChanged)
-	reportsLocked = false
-	smPolicy.ReportsMu.Unlock()
+	// handleRuleReports acquires ReportsMu itself and can notify AFs.
+	unlock()
 
 	// PCC Rule Error Report (subclause 4.2.4.15 in TS29512), notified with the other AF events; an
 	// access network information report answers its request (subclause 4.2.4.9 in TS29512).
@@ -1078,7 +1076,7 @@ func (p *Processor) HandleUpdateSmPolicyContextRequest(
 	}
 
 	logger.SmPolicyLog.Tracef("SMPolicy smPolicyID[%s] Update", smPolicyId)
-	// Encoded under ReportsMu, as the influence data notifications may be changing the policy
+	// Encoded under ReportsMu, as N5 or influence data notifications may be changing the policy
 	smPolicy.ReportsMu.Lock()
 	body, err := encodeUpdatedSmPolicyDecision(decisionBefore, snapshotErr, smPolicy.PolicyDecision)
 	smPolicy.ReportsMu.Unlock()
