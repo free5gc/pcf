@@ -157,6 +157,52 @@ func assertProblem(t *testing.T, response *httptest.ResponseRecorder, status int
 	}
 }
 
+func TestCreateSmPolicyInfluenceLookupFailure(t *testing.T) {
+	mt := mtest.New(t, mtest.NewOptions().ClientType(mtest.Mock))
+	for _, replace := range []bool{false, true} {
+		mt.Run(fmt.Sprintf("replace=%t", replace), func(mt *mtest.T) {
+			p, ue, request := allocationTestProcessor(mt.T, mt, 2, 0)
+			id := ue.Supi + "-2"
+			if replace {
+				previous := ue.NewUeSmPolicyData(id, request, &models.Udr_DR_SmPolicyData{})
+				previous.PolicyDecision = &models.Pcf_SMPolCtrl_SmPolicyDecision{}
+			}
+			before := ue.SmPolicyData[id]
+			server := newAllocationTestServer(mt.T, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch {
+				case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/sm-data"):
+					w.Header().Set("Content-Type", "application/json")
+					if _, err := fmt.Fprint(w, `{}`); err != nil {
+						mt.Error(err)
+					}
+				case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/influenceData"):
+					w.Header().Set("Content-Type", "application/problem+json")
+					w.WriteHeader(http.StatusServiceUnavailable)
+					if _, err := fmt.Fprint(w, `{"status":503}`); err != nil {
+						mt.Error(err)
+					}
+				default:
+					mt.Errorf("unexpected request after failed lookup: %s %s", r.Method, r.URL.Path)
+					w.WriteHeader(http.StatusNotFound)
+				}
+			}))
+			ue.UdrUri = server.URL
+			mt.AddMockResponses(mockFind(qosFlowDataColl), mockFind(flowRuleDataColl), mockFind(chargingDataColl))
+			response := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(response)
+			c.Request = httptest.NewRequestWithContext(mt.T.Context(), http.MethodPost, "/sm-policies", nil)
+			p.HandleCreateSmPolicyRequest(c, request)
+			assertProblem(mt.T, response, http.StatusInternalServerError, "SYSTEM_FAILURE")
+			if response.Header().Get("Location") != "" || response.Header().Get("Content-Type") != "application/problem+json" {
+				mt.Fatalf("unexpected headers: %v", response.Header())
+			}
+			if current, exists := ue.SmPolicyData[id]; exists != replace || current != before {
+				mt.Fatal("failed lookup changed the stored SM policy")
+			}
+		})
+	}
+}
+
 func TestCreateSmPolicyAllocationFailures(t *testing.T) {
 	mt := mtest.New(t, mtest.NewOptions().ClientType(mtest.Mock))
 	for _, tc := range []struct {

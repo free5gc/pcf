@@ -433,13 +433,20 @@ func (p *Processor) HandleCreateSmPolicyRequest(
 	}
 
 	udrClient := util.GetNudrClient(udrUri)
-	// var resp *http.Response
-	resp, err := udrClient.InfluenceDataStoreApi.
-		ReadInfluenceData(ctx, &reqParam)
-	trafficInfluDatas := resp.Udr_DR_TrafficInfluData
+	resp, err := udrClient.InfluenceDataStoreApi.ReadInfluenceData(ctx, &reqParam)
 	if err != nil || resp == nil {
-		logger.SmPolicyLog.Warnf("Error response from UDR Application Data Influence Data Get")
+		logger.SmPolicyLog.Error("Failed to read traffic influence data from UDR")
+		problem := models.ProblemDetails{
+			Status: http.StatusInternalServerError,
+			Cause:  "SYSTEM_FAILURE",
+			Detail: "Unable to retrieve traffic influence data",
+		}
+		c.Set(sbi.IN_PB_DETAILS_CTX_STR, problem.Cause)
+		c.Header("Content-Type", "application/problem+json")
+		c.JSON(int(problem.Status), problem)
+		return
 	}
+	trafficInfluDatas := resp.Udr_DR_TrafficInfluData
 	logger.SmPolicyLog.Infof("Matched [%d] trafficInfluDatas from UDR", len(trafficInfluDatas))
 	if len(trafficInfluDatas) != 0 {
 		// UE identity in UDR appData and apply appData to sm poliocy
