@@ -12,6 +12,9 @@ import (
 	"sync"
 	"time"
 
+	"golang.org/x/oauth2"
+
+	"github.com/free5gc/openapi"
 	"github.com/free5gc/openapi/models"
 	"github.com/free5gc/openapi/nrf/NFDisc"
 	pcf_context "github.com/free5gc/pcf/internal/context"
@@ -156,6 +159,11 @@ func (s *nbsfService) RegisterPCFBinding(smPolicyData *pcf_context.UeSmPolicyDat
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "application/json")
 
+	// Add the OAuth2 access token for nbsf-management (3GPP TS 33.501 clause 13.4.1)
+	if err = s.setAccessToken(req); err != nil {
+		return "", err
+	}
+
 	// Send request
 	client := s.getHTTPClient()
 	resp, err := client.Do(req)
@@ -256,6 +264,11 @@ func (s *nbsfService) UpdatePCFBinding(bindingId string, smPolicyData *pcf_conte
 	req.Header.Set("Content-Type", "application/json-patch+json")
 	req.Header.Set("Accept", "application/json")
 
+	// Add the OAuth2 access token for nbsf-management (3GPP TS 33.501 clause 13.4.1)
+	if err = s.setAccessToken(req); err != nil {
+		return err
+	}
+
 	// Send request
 	client := s.getHTTPClient()
 	resp, err := client.Do(req)
@@ -305,6 +318,11 @@ func (s *nbsfService) DeletePCFBinding(bindingId string) error {
 		return fmt.Errorf("failed to create request: %w", err)
 	}
 
+	// Add the OAuth2 access token for nbsf-management (3GPP TS 33.501 clause 13.4.1)
+	if err = s.setAccessToken(req); err != nil {
+		return err
+	}
+
 	// Send request
 	client := s.getHTTPClient()
 	resp, err := client.Do(req)
@@ -324,4 +342,28 @@ func (s *nbsfService) DeletePCFBinding(bindingId string) error {
 	}
 
 	return fmt.Errorf("unexpected response status: %d", resp.StatusCode)
+}
+
+// setAccessToken sets the OAuth2 access token for the nbsf-management service on req when the
+// NRF requires OAuth2. GetTokenCtx returns a context without a token source otherwise.
+func (s *nbsfService) setAccessToken(req *http.Request) error {
+	tokenCtx, problemDetails, err := s.consumer.Context().GetTokenCtx(
+		models.Nrf_NFMgmt_ServiceName_NBSF_MANAGEMENT, models.Nrf_NFMgmt_NFType_BSF)
+	if err != nil {
+		return fmt.Errorf("get nbsf-management access token: %w", err)
+	}
+	if problemDetails != nil {
+		return fmt.Errorf("get nbsf-management access token: %s %s", problemDetails.Cause, problemDetails.Detail)
+	}
+
+	source, ok := tokenCtx.Value(openapi.ContextOAuth2).(oauth2.TokenSource)
+	if !ok {
+		return nil
+	}
+	token, err := source.Token()
+	if err != nil {
+		return fmt.Errorf("get nbsf-management access token: %w", err)
+	}
+	token.SetAuthHeader(req)
+	return nil
 }
