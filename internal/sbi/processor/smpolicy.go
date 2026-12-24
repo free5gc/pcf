@@ -3,6 +3,7 @@ package processor
 import (
 	"context"
 	"fmt"
+	"math"
 	"net/http"
 	"slices"
 	"strconv"
@@ -61,8 +62,14 @@ func loadFlowChargingTemplate(
 		return nil, false, nil
 	}
 
-	qosRef, _ := flowRule["qosRef"].(float64)
-	filter["qosRef"] = qosRef
+	qosRef, hasQosRef, err := flowRuleInt(flowRule, "qosRef")
+	if err != nil {
+		return nil, false, err
+	}
+	if !hasQosRef {
+		qosRef = 0
+	}
+	filter["qosRef"] = float64(qosRef)
 	if qosRef == 0 {
 		filter["qosRef"] = bson.M{"$in": bson.A{nil, 0}}
 	}
@@ -71,6 +78,95 @@ func loadFlowChargingTemplate(
 		return nil, false, fmt.Errorf("required charging configuration missing for flow %v", filter)
 	}
 	return data, online, err
+}
+
+// flowRuleInt reads a numeric field from a flow rule stored in MongoDB. The
+// BSON decoder returns int32, int64 or float64 depending on how the value was
+// written (the WebConsole stores Go ints, which are encoded as int32 when they
+// fit), so accept all of them and reject non-integral or out-of-range values.
+func flowRuleInt(rule map[string]interface{}, key string) (int32, bool, error) {
+	value, ok := rule[key]
+	if !ok || value == nil {
+		return 0, false, nil
+	}
+	switch v := value.(type) {
+	case int32:
+		return v, true, nil
+	case int64:
+		if v < math.MinInt32 || v > math.MaxInt32 {
+			return 0, false, fmt.Errorf("%s is out of range: %d", key, v)
+		}
+		return int32(v), true, nil
+	case int:
+		if v < math.MinInt32 || v > math.MaxInt32 {
+			return 0, false, fmt.Errorf("%s is out of range: %d", key, v)
+		}
+		return int32(v), true, nil
+	case float64:
+		if math.IsNaN(v) || math.IsInf(v, 0) || v != math.Trunc(v) {
+			return 0, false, fmt.Errorf("%s must be an integer, got %v", key, v)
+		}
+		if v < math.MinInt32 || v > math.MaxInt32 {
+			return 0, false, fmt.Errorf("%s is out of range: %v", key, v)
+		}
+		return int32(v), true, nil
+	default:
+		return 0, false, fmt.Errorf("%s must be a number, got %T", key, value)
+	}
+}
+
+// encodeFlowFilter converts the flow rule filter stored in MongoDB
+// ("<address>[/<mask>] [<start>-<end>]") into an IPFilterRule description
+// accepted by the UPF. Malformed filters return an error instead of panicking.
+func encodeFlowFilter(filter string) (string, error) {
+	tokens := strings.Fields(filter)
+	if len(tokens) == 0 || len(tokens) > 2 {
+		return "", fmt.Errorf("invalid filter %q: expected an address and an optional port range", filter)
+	}
+	flowDescription := flowdesc.NewIPFilterRule()
+	flowDescription.Action = flowdesc.Permit
+	flowDescription.Dir = flowdesc.Out
+	flowDescription.Src = tokens[0]
+	flowDescription.Dst = "assigned" // Hardcode destination (TS 29.212 5.4.2)
+	if len(tokens) == 2 {
+		portParts := strings.Split(tokens[1], "-")
+		if len(portParts) != 2 || portParts[0] == "" || portParts[1] == "" {
+			return "", fmt.Errorf("invalid port range %q in filter %q: expected <start>-<end>", tokens[1], filter)
+		}
+		lower, err := strconv.Atoi(portParts[0])
+		if err != nil {
+			return "", fmt.Errorf("invalid port range %q in filter %q: %w", tokens[1], filter, err)
+		}
+		upper, err := strconv.Atoi(portParts[1])
+		if err != nil {
+			return "", fmt.Errorf("invalid port range %q in filter %q: %w", tokens[1], filter, err)
+		}
+		if lower < 0 || upper > 65535 || lower > upper {
+			return "", fmt.Errorf("invalid port range %q in filter %q: expected 0 <= start <= end <= 65535",
+				tokens[1], filter)
+		}
+		if lower > 1 || upper < 65535 { // Port range need to be assigned
+			flowDescription.SrcPorts = flowdesc.PortRanges{
+				flowdesc.PortRange{
+					Start: uint16(lower),
+					End:   uint16(upper),
+				},
+			}
+		}
+	}
+	encoded, err := flowdesc.Encode(flowDescription)
+	if err != nil {
+		return "", fmt.Errorf("invalid filter %q: %w", filter, err)
+	}
+	return encoded, nil
+}
+
+func sendFlowRuleError(c *gin.Context, index int, err error) {
+	problemDetail := util.GetProblemDetail(fmt.Sprintf("flow rule %d: %v", index, err),
+		util.ERROR_INITIAL_PARAMETERS)
+	logger.SmPolicyLog.Warnln(problemDetail.Detail)
+	c.Set(sbi.IN_PB_DETAILS_CTX_STR, problemDetail.Cause)
+	c.JSON(int(problemDetail.Status), problemDetail)
 }
 
 func sendChargingDataError(c *gin.Context, err error) {
@@ -303,48 +399,29 @@ func (p *Processor) HandleCreateSmPolicyRequest(
 	for i, flowRule := range flowRulesInterface {
 		direction, directionErr := util.ConfiguredFlowDirection(flowRule["flowDirection"])
 		if directionErr != nil {
-			detail := fmt.Sprintf("flow rule %d: %v", i, directionErr)
-			problemDetail := util.GetProblemDetail(detail, util.ERROR_INITIAL_PARAMETERS)
-			c.Set(sbi.IN_PB_DETAILS_CTX_STR, problemDetail.Cause)
-			c.JSON(int(problemDetail.Status), problemDetail)
+			sendFlowRuleError(c, i, directionErr)
 			return
 		}
 		logger.SmPolicyLog.Tracef("flowRule %d: %s\n", i, util.MarshToJsonString(flowRule))
-		precedence := int32(flowRule["precedence"].(float64))
+		precedence, hasPrecedence, precedenceErr := flowRuleInt(flowRule, "precedence")
+		if precedenceErr != nil {
+			sendFlowRuleError(c, i, precedenceErr)
+			return
+		}
+		if !hasPrecedence {
+			sendFlowRuleError(c, i, fmt.Errorf("missing precedence"))
+			return
+		}
+		qosRef, hasQosRef, qosRefErr := flowRuleInt(flowRule, "qosRef")
+		if qosRefErr != nil {
+			sendFlowRuleError(c, i, qosRefErr)
+			return
+		}
 		if val, ok := flowRule["filter"].(string); ok {
-			tokens := strings.Split(val, " ")
-
-			FlowDescription := flowdesc.NewIPFilterRule()
-			FlowDescription.Action = flowdesc.Permit
-			FlowDescription.Dir = flowdesc.Out
-			FlowDescription.Src = tokens[0]
-			FlowDescription.Dst = "assigned" // Hardcode destination (TS 29.212 5.4.2)
-
-			var err1, err2 error
-			portLowerBound := 1
-			portUpperBound := 65535
-			if len(tokens) > 1 {
-				portLowerBound, err1 = strconv.Atoi(strings.Split(tokens[1], "-")[0])
-				portUpperBound, err2 = strconv.Atoi(strings.Split(tokens[1], "-")[1])
-			}
-
-			if err1 != nil || err2 != nil {
-				logger.SmPolicyLog.Warnln("Wrong Port format in IP Filter's setting:", tokens[1], ", set to 1-65535")
-			}
-
-			if portLowerBound > 1 || portUpperBound < 65535 { // Port range need to be assigned
-				FlowDescription.SrcPorts = flowdesc.PortRanges{
-					flowdesc.PortRange{
-						Start: uint16(portLowerBound),
-						End:   uint16(portUpperBound),
-					},
-				}
-			}
-
-			var FlowDescriptionStr string
-			FlowDescriptionStr, err = flowdesc.Encode(FlowDescription)
-			if err != nil {
-				logger.SmPolicyLog.Errorf("Error occurs when encoding flow despcription: %s\n", err)
+			FlowDescriptionStr, filterErr := encodeFlowFilter(val)
+			if filterErr != nil {
+				sendFlowRuleError(c, i, filterErr)
+				return
 			}
 
 			pccRule := util.CreatePccRule(smPolicyData.PccRuleIdGenerator, precedence, []models.Pcf_SMPolCtrl_FlowInformation{
@@ -397,7 +474,7 @@ func (p *Processor) HandleCreateSmPolicyRequest(
 				}
 				ue.RatingGroupData[smPolicyID] = append(ue.RatingGroupData[smPolicyID], chgData.RatingGroup)
 			}
-			if qosRef, ok := flowRule["qosRef"].(float64); ok {
+			if hasQosRef {
 				util.SetPccRuleRelatedByQosRef(&decision, pccRule, strconv.Itoa(int(qosRef)))
 			}
 			smPolicyData.PccRuleIdGenerator++
