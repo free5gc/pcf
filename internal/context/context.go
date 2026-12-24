@@ -82,6 +82,7 @@ type AppSessionData struct {
 var pcfContext = PCFContext{}
 
 type NFContext interface {
+	OAuth2Enabled() bool
 	AuthorizationCheck(token string, serviceName models.Nrf_NFMgmt_ServiceName) error
 }
 
@@ -537,4 +538,8 @@ func (c *PCFContext) AuthorizationCheck(token string, serviceName models.Nrf_NFM
 	return oauth.VerifyOAuth(token, string(serviceName), oauth.AudiencePolicy{
 		NFInstanceID: c.NfId, NFType: models.Nrf_NFMgmt_NFType_PCF,
 	}, c.NrfNfInstanceID, c.NrfCertPem)
+}
+
+func (c *PCFContext) OAuth2Enabled() bool {
+	return c.OAuth2Required
 }

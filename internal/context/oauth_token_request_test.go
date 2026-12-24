@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
-	"net/http/httptest"
 	"sync/atomic"
 	"testing"
 
@@ -16,6 +15,7 @@ import (
 
 	"github.com/free5gc/openapi"
 	"github.com/free5gc/openapi/models"
+	"github.com/free5gc/openapi/testutil"
 )
 
 // Exercise the actual OpenAPI HTTP client against a local NRF token endpoint.
@@ -24,7 +24,7 @@ import (
 func TestOAuthMigrationTokenRequest(t *testing.T) {
 	consumerID, nrfID := uuid.NewString(), uuid.NewString()
 	var calls atomic.Int32
-	server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	server := testutil.NewTLS(t).Server(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		n := calls.Add(1)
 		assert.Equal(t, http.MethodPost, r.Method)
 		assert.Equal(t, "/oauth2/token", r.URL.Path)
@@ -48,10 +48,6 @@ func TestOAuthMigrationTokenRequest(t *testing.T) {
 			"expires_in": 3600, "scope": "nnrf-disc",
 		}))
 	}))
-	server.Config.Protocols = new(http.Protocols)
-	server.Config.Protocols.SetHTTP1(true)
-	server.Config.Protocols.SetUnencryptedHTTP2(true)
-	server.Start()
 	defer server.Close()
 	ctx := &PCFContext{NfId: consumerID, NrfUri: server.URL, NrfNfInstanceID: nrfID, OAuth2Required: true}
 	scope := models.Nrf_NFMgmt_ServiceName_NNRF_DISC

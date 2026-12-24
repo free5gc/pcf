@@ -5,6 +5,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 
+	"github.com/free5gc/openapi"
 	"github.com/free5gc/openapi/models"
 	pcf_context "github.com/free5gc/pcf/internal/context"
 	"github.com/free5gc/pcf/internal/logger"
@@ -21,6 +22,13 @@ func NewRouterAuthorizationCheck(serviceName models.Nrf_NFMgmt_ServiceName) *Rou
 }
 
 func (rac *RouterAuthorizationCheck) Check(c *gin.Context, pcfContext pcf_context.NFContext) {
+	if pcfContext.OAuth2Enabled() {
+		if err := openapi.VerifyOAuthClientCertificate(c.Request.TLS); err != nil {
+			c.JSON(http.StatusUnauthorized, gin.H{"error": err.Error()})
+			c.Abort()
+			return
+		}
+	}
 	token := c.Request.Header.Get("Authorization")
 	err := pcfContext.AuthorizationCheck(token, rac.serviceName)
 	if err != nil {
