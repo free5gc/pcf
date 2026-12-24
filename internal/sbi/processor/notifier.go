@@ -66,6 +66,8 @@ func (p *Processor) HandleInfluenceDataUpdateNotify(
 	}
 	storedPolicy.InfluenceDataMu.Lock()
 	defer storedPolicy.InfluenceDataMu.Unlock()
+	// The policy is staged and committed under ReportsMu, as for an SM policy update, so that
+	// neither commits over the changes of the other.
 	storedPolicy.ReportsMu.Lock()
 	unlock := sync.OnceFunc(storedPolicy.ReportsMu.Unlock)
 	defer unlock()
@@ -194,7 +196,9 @@ func (p *Processor) HandleInfluenceDataUpdateNotify(
 	storedPolicy.PccRuleIdGenerator = smPolicy.PccRuleIdGenerator
 	storedPolicy.ChargingIdGenerator = smPolicy.ChargingIdGenerator
 	storedPolicy.TrafficInfluence = smPolicy.TrafficInfluence
-	// The N7 callback may synchronously dispatch a rule report.
+	notificationUri := storedPolicy.PolicyContext.NotificationUri
+	// The N7 callback may synchronously dispatch a rule report, and the SMF may be waiting for an
+	// SM policy update to be answered.
 	unlock()
 	smPolicyNotification := models.Pcf_SMPolCtrl_SmPolicyNotification{
 		ResourceUri:      util.GetResourceUri(models.Nrf_NFMgmt_ServiceName_NPCF_SMPOLICYCONTROL, smPolicyID),
@@ -202,7 +206,7 @@ func (p *Processor) HandleInfluenceDataUpdateNotify(
 	}
 	if len(decision.PccRules) != 0 || len(decision.TraffContDecs) != 0 ||
 		len(decision.QosDecs) != 0 || len(decision.ChgDecs) != 0 {
-		p.SendSMPolicyUpdateNotification(smPolicy.PolicyContext.NotificationUri, &smPolicyNotification)
+		p.SendSMPolicyUpdateNotification(notificationUri, &smPolicyNotification)
 	}
 	c.Status(http.StatusNoContent)
 }

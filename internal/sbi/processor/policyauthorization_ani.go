@@ -367,13 +367,15 @@ func (p *Processor) waitAccessNetworkInfo(appSession *pcf_context.AppSessionData
 		ResourceUri:      util.GetResourceUri(models.Nrf_NFMgmt_ServiceName_NPCF_SMPOLICYCONTROL, smPolicyID),
 		SmPolicyDecision: clonePolicyDecision(smPolicy.PolicyDecision),
 	}
+	// Read before the unlock: an SM policy update commits the policy context under ReportsMu.
+	notificationUri := smPolicy.PolicyContext.NotificationUri
 	// The synchronous callback can deliver a report under ReportsMu.
 	smPolicy.ReportsMu.Unlock()
 	timer := time.NewTimer(aniDeletionTimeout)
 	defer timer.Stop()
 	// Sent synchronously, as the deletion waits anyway: the decision is not read while other requests
 	// modify it. The SMF may answer with the information (UeCampingRep), handed to aniReport.
-	p.SendSMPolicyUpdateNotification(smPolicy.PolicyContext.NotificationUri, &notification)
+	p.SendSMPolicyUpdateNotification(notificationUri, &notification)
 	select {
 	case reported := <-aniReport:
 		evsNotif := &models.Pcf_PolAuth_EventsNotification{

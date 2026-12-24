@@ -77,7 +77,8 @@ type UeAMPolicyData struct {
 type UeSmPolicyData struct {
 	InfluenceDataMu sync.Mutex
 	// ReportsMu serializes PCC rule and AF-session changes for an established
-	// policy (N5, N7 updates/reports and TI). Release it before callbacks and
+	// policy (N5, N7 updates/reports and TI). The N7 updates and TI stage the
+	// policy and commit it under the lock. Release it before callbacks and
 	// ANI waits. If both locks are needed, take InfluenceDataMu first.
 	ReportsMu sync.Mutex
 
@@ -337,28 +338,7 @@ func (
 			}
 		}
 		delete(decision.PccRules, pccRuleId)
-		// Prune stale references from related app-sessions.
-		for appSessionId := range policy.AppSessions {
-			if val, ok := GetSelf().AppSessionPool.Load(appSessionId); ok {
-				appSession := val.(*AppSessionData)
-				if appSession.RelatedPccRuleIds != nil {
-					for key, relatedId := range appSession.RelatedPccRuleIds {
-						if relatedId == pccRuleId {
-							delete(appSession.RelatedPccRuleIds, key)
-						}
-					}
-					if len(appSession.RelatedPccRuleIds) == 0 {
-						appSession.RelatedPccRuleIds = nil
-					}
-				}
-				if appSession.PccRuleIdMapToCompId != nil {
-					delete(appSession.PccRuleIdMapToCompId, pccRuleId)
-					if len(appSession.PccRuleIdMapToCompId) == 0 {
-						appSession.PccRuleIdMapToCompId = nil
-					}
-				}
-			}
-		}
+		policy.removeAppSessionPccRuleRefs(pccRuleId)
 
 		if policy.TrafficInfluence != nil {
 			delete(policy.TrafficInfluence.RuleSources, pccRuleId)
@@ -375,6 +355,32 @@ func (
 		return fmt.Errorf("can't find the pccRuleId[%s] in Session[%d]", pccRuleId, policy.PolicyContext.PduSessionId)
 	}
 	return nil
+}
+
+// removeAppSessionPccRuleRefs prunes the references of the AF sessions of the SM policy to the
+// removed PCC rule pccRuleId.
+func (policy *UeSmPolicyData) removeAppSessionPccRuleRefs(pccRuleId string) {
+	for appSessionId := range policy.AppSessions {
+		if val, ok := GetSelf().AppSessionPool.Load(appSessionId); ok {
+			appSession := val.(*AppSessionData)
+			if appSession.RelatedPccRuleIds != nil {
+				for key, relatedId := range appSession.RelatedPccRuleIds {
+					if relatedId == pccRuleId {
+						delete(appSession.RelatedPccRuleIds, key)
+					}
+				}
+				if len(appSession.RelatedPccRuleIds) == 0 {
+					appSession.RelatedPccRuleIds = nil
+				}
+			}
+			if appSession.PccRuleIdMapToCompId != nil {
+				delete(appSession.PccRuleIdMapToCompId, pccRuleId)
+				if len(appSession.PccRuleIdMapToCompId) == 0 {
+					appSession.PccRuleIdMapToCompId = nil
+				}
+			}
+		}
+	}
 }
 
 // Check if the afEvent exists in smPolicy
