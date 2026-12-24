@@ -226,6 +226,8 @@ func TestMediaReplacementReportsRemovedRules(t *testing.T) {
 	p, session := newAniTestSession(t, noNetLocSuppFeat, noNetLocSuppFeat)
 	policy := session.SmPolicyData
 	policy.PolicyContext.NotificationUri = server.URL
+	ul, dl := 100.0, 100.0
+	policy.RemainGbrUL, policy.RemainGbrDL = &ul, &dl
 	policy.PccRuleIdGenerator = 1
 	policy.PackFiltMapToPccRuleId = make(map[string]string)
 	session.RelatedPccRuleIds = make(map[string]string)
@@ -233,7 +235,8 @@ func TestMediaReplacementReportsRemovedRules(t *testing.T) {
 
 	media := func(flow int32, port int) *models.Pcf_PolAuth_MediaComponentRm {
 		return &models.Pcf_PolAuth_MediaComponentRm{
-			MedCompN: 1,
+			MedCompN: 1, MedType: models.Pcf_PolAuth_MediaType_AUDIO,
+			MarBwUl: "80 Kbps", MirBwUl: "80 Kbps", MarBwDl: "80 Kbps", MirBwDl: "80 Kbps",
 			MedSubComps: map[string]*models.Pcf_PolAuth_MediaSubComponentRm{
 				strconv.Itoa(int(flow)): {FNum: flow, FDescs: []string{
 					fmt.Sprintf("permit in 17 from 10.60.0.1 to 10.100.200.50 %d", port),
@@ -245,7 +248,7 @@ func TestMediaReplacementReportsRemovedRules(t *testing.T) {
 	// Seed an existing media/PCC rule, as created by the initial AF request.
 	initial := transferMedCompRmToMedComp(media(7, 5201))
 	flow := initial.MedSubComps["7"]
-	rule, problem := handleMediaSubComponent(policy, initial, &flow, 9, nil)
+	rule, problem := handleMediaSubComponent(policy, initial, &flow, 1, nil)
 	require.Nil(t, problem)
 	session.AppSessionContext.AscReqData.MedComponents = map[string]models.Pcf_PolAuth_MediaComponent{"1": *initial}
 	session.RelatedPccRuleIds["1-7"] = rule.PccRuleId
@@ -301,6 +304,10 @@ func TestMediaReplacementReportsRemovedRules(t *testing.T) {
 		key := "1-" + strconv.Itoa(int(id))
 		current := session.RelatedPccRuleIds[key]
 		require.NotEmpty(t, current)
+		require.Equal(t, key, session.PccRuleIdMapToCompId[current])
+		require.NotContains(t, session.PccRuleIdMapToCompId, previous)
+		require.Equal(t, 20.0, ul)
+		require.Equal(t, 20.0, dl)
 		require.NotNil(t, decision.PccRules[current])
 		require.Same(t, subscription, session.AppSessionContext.AscReqData.EvSubsc)
 		require.Equal(t, subscription.NotifUri, session.EventUri)
@@ -318,6 +325,8 @@ func TestMediaReplacementReportsRemovedRules(t *testing.T) {
 		previous = current
 	}
 	decision := modify(nil)
+	require.Equal(t, 100.0, ul)
+	require.Equal(t, 100.0, dl)
 	require.Contains(t, decision.PccRules, previous)
 	require.Nil(t, decision.PccRules[previous])
 	require.Empty(t, policy.PolicyDecision.PccRules)
@@ -449,5 +458,148 @@ func TestPatchEventSubscriptionPresence(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// TS 29.514 §4.2.3.2: exceeding the subscribed guaranteed bandwidth rejects
+// the PATCH, not the previously authorized media (free5gc/free5gc#1435).
+func TestRejectedMediaReplacementPreservesPolicy(t *testing.T) {
+	p, session := newAniTestSession(t, noNetLocSuppFeat, noNetLocSuppFeat)
+	policy := session.SmPolicyData
+	policy.PccRuleIdGenerator = 1
+	policy.PackFiltMapToPccRuleId = make(map[string]string)
+	ul, dl := 100.0, 100.0
+	policy.RemainGbrUL, policy.RemainGbrDL = &ul, &dl
+	media := &models.Pcf_PolAuth_MediaComponentRm{
+		MedCompN: 1, MedType: models.Pcf_PolAuth_MediaType_AUDIO,
+		MarBwUl: "80 Kbps", MirBwUl: "80 Kbps", MarBwDl: "80 Kbps", MirBwDl: "80 Kbps",
+		MedSubComps: map[string]*models.Pcf_PolAuth_MediaSubComponentRm{
+			"7": {FNum: 7, FDescs: []string{
+				"permit in 17 from 10.60.0.1 to 10.100.200.50 5201",
+				"permit out 17 from 10.100.200.50 5201 to 10.60.0.1",
+			}},
+		},
+	}
+	initial := transferMedCompRmToMedComp(media)
+	flow := initial.MedSubComps["7"]
+	rule, problem := handleMediaSubComponent(policy, initial, &flow, 1, nil)
+	require.Nil(t, problem)
+	require.Equal(t, 20.0, ul)
+	require.Equal(t, 20.0, dl)
+	session.AppSessionContext.AscReqData.MedComponents = map[string]models.Pcf_PolAuth_MediaComponent{"1": *initial}
+	session.RelatedPccRuleIds = map[string]string{"1-7": rule.PccRuleId}
+	session.PccRuleIdMapToCompId = map[string]string{rule.PccRuleId: "1-7"}
+	before, err := json.Marshal(policy.PolicyDecision)
+	require.NoError(t, err)
+	ids := snapshotPolicyAuth(policy)
+
+	for _, partial := range []bool{false, true} {
+		if partial {
+			// Each flow fits alone. Whichever is processed first, the next
+			// one is rejected after a new PCC rule has already been staged.
+			media.MarBwDl, media.MirBwDl = "80 Kbps", "80 Kbps"
+			media.MedSubComps["8"] = &models.Pcf_PolAuth_MediaSubComponentRm{
+				FNum: 8, FDescs: []string{
+					"permit in 17 from 10.60.0.1 to 10.100.200.50 5202",
+					"permit out 17 from 10.100.200.50 5202 to 10.60.0.1",
+				},
+			}
+		} else {
+			media.MarBwDl, media.MirBwDl = "120 Kbps", "120 Kbps"
+		}
+		w := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(w)
+		p.HandleModAppSessionContext(c, aniTestAppSessionID, models.Pcf_PolAuth_AppSessionContextUpdateData{
+			MedComponents: map[string]*models.Pcf_PolAuth_MediaComponentRm{"1": media},
+		})
+		require.Equal(t, http.StatusForbidden, w.Code, w.Body.String())
+		require.Contains(t, w.Body.String(), "REQUESTED_SERVICE_NOT_AUTHORIZED")
+		after, err := json.Marshal(policy.PolicyDecision)
+		require.NoError(t, err)
+		require.JSONEq(t, string(before), string(after))
+		require.Equal(t, ids, snapshotPolicyAuth(policy))
+		require.Equal(t, 20.0, ul)
+		require.Equal(t, 20.0, dl)
+		require.Equal(t, *initial, session.AppSessionContext.AscReqData.MedComponents["1"])
+		require.Equal(t, rule.PccRuleId, session.RelatedPccRuleIds["1-7"])
+		require.Equal(t, "1-7", session.PccRuleIdMapToCompId[rule.PccRuleId])
+		require.Len(t, policy.PackFiltMapToPccRuleId, len(rule.FlowInfos))
+		for _, info := range rule.FlowInfos {
+			require.Equal(t, rule.PccRuleId, policy.PackFiltMapToPccRuleId[info.PackFiltId])
+		}
+	}
+}
+
+func TestMediaCommitKeepsUnrelatedPolicyChanges(t *testing.T) {
+	_, session := newAniTestSession(t, noNetLocSuppFeat, noNetLocSuppFeat)
+	policy := session.SmPolicyData
+	policy.PackFiltMapToPccRuleId = make(map[string]string)
+	staged := stageMediaUpdate(session)
+	staged.SmPolicyData.PolicyDecision.PccRules = map[string]*models.Pcf_SMPolCtrl_PccRule{
+		"media": {PccRuleId: "media"},
+	}
+	// A different operation updates the same SM policy after staging.
+	peer := &models.Pcf_SMPolCtrl_PccRule{PccRuleId: "peer"}
+	policy.PolicyDecision.PccRules = map[string]*models.Pcf_SMPolCtrl_PccRule{"peer": peer}
+	policy.PackFiltMapToPccRuleId["peer-filter"] = "peer"
+	policy.TrafficInfluence = &pcf_context.TrafficInfluenceState{RuleSources: map[string]string{"derived": "peer"}}
+	policy.PolicyDecision.PolicyCtrlReqTriggers = []models.Pcf_SMPolCtrl_PolicyControlRequestTrigger{
+		models.Pcf_SMPolCtrl_PolicyControlRequestTrigger_SUCC_RES_ALLO,
+	}
+	commitMediaUpdate(session, staged, nil, map[string]string{"1": "media"}, nil)
+	require.Same(t, peer, policy.PolicyDecision.PccRules["peer"])
+	require.Contains(t, policy.PolicyDecision.PccRules, "media")
+	require.Equal(t, "peer", policy.PackFiltMapToPccRuleId["peer-filter"])
+	require.NotNil(t, policy.TrafficInfluence)
+	require.Equal(t, "peer", policy.TrafficInfluence.RuleSources["derived"])
+	require.Contains(t, policy.PolicyDecision.PolicyCtrlReqTriggers,
+		models.Pcf_SMPolCtrl_PolicyControlRequestTrigger_SUCC_RES_ALLO)
+}
+
+func TestConcurrentMediaAndSubscriptionUpdates(t *testing.T) {
+	p, session := newAniTestSession(t, noNetLocSuppFeat, noNetLocSuppFeat)
+	policy := session.SmPolicyData
+	policy.PccRuleIdGenerator = 1
+	policy.PackFiltMapToPccRuleId = make(map[string]string)
+	session.RelatedPccRuleIds = nil
+	start := make(chan struct{})
+	done := make(chan int, 3)
+	for n := 1; n <= 2; n++ {
+		go func() {
+			w := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(w)
+			component := &models.Pcf_PolAuth_MediaComponentRm{
+				MedCompN: int32(n), MedType: models.Pcf_PolAuth_MediaType_DATA,
+				MedSubComps: map[string]*models.Pcf_PolAuth_MediaSubComponentRm{
+					"1": {FNum: 1, FDescs: []string{fmt.Sprintf("permit in 17 from 10.60.0.1 to 10.100.200.50 %d", 5200+n)}},
+				},
+			}
+			<-start
+			p.HandleModAppSessionContext(c, aniTestAppSessionID, models.Pcf_PolAuth_AppSessionContextUpdateData{
+				MedComponents: map[string]*models.Pcf_PolAuth_MediaComponentRm{strconv.Itoa(n): component},
+			})
+			done <- w.Code
+		}()
+	}
+	event := models.Pcf_PolAuth_AfEvent_SUCCESSFUL_RESOURCES_ALLOCATION
+	go func() {
+		w := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(w)
+		<-start
+		p.HandleUpdateEventsSubscContext(c, aniTestAppSessionID, models.Pcf_PolAuth_EventsSubscReqData{
+			Events:   []models.Pcf_PolAuth_AfEventSubscription{{Event: event}},
+			NotifUri: "http://af.example/allocation",
+		})
+		done <- w.Code
+	}()
+	close(start)
+	require.ElementsMatch(t, []int{200, 200, 201}, []int{<-done, <-done, <-done})
+	require.Contains(t, session.Events, event)
+	require.Len(t, policy.PolicyDecision.PccRules, 2)
+	require.Len(t, policy.PackFiltMapToPccRuleId, 2)
+	for _, key := range []string{"1-1", "2-1"} {
+		id := session.RelatedPccRuleIds[key]
+		require.NotNil(t, policy.PolicyDecision.PccRules[id])
+		require.Equal(t, key, session.PccRuleIdMapToCompId[id])
 	}
 }

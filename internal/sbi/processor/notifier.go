@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"net/http"
 	"strings"
+	"sync"
 
 	"github.com/gin-gonic/gin"
 	"github.com/mohae/deepcopy"
@@ -65,6 +66,9 @@ func (p *Processor) HandleInfluenceDataUpdateNotify(
 	}
 	storedPolicy.InfluenceDataMu.Lock()
 	defer storedPolicy.InfluenceDataMu.Unlock()
+	storedPolicy.ReportsMu.Lock()
+	unlock := sync.OnceFunc(storedPolicy.ReportsMu.Unlock)
+	defer unlock()
 
 	// Commit the routing policy only after the entire notification batch succeeds.
 	smPolicy := &pcf_context.UeSmPolicyData{
@@ -190,6 +194,8 @@ func (p *Processor) HandleInfluenceDataUpdateNotify(
 	storedPolicy.PccRuleIdGenerator = smPolicy.PccRuleIdGenerator
 	storedPolicy.ChargingIdGenerator = smPolicy.ChargingIdGenerator
 	storedPolicy.TrafficInfluence = smPolicy.TrafficInfluence
+	// The N7 callback may synchronously dispatch a rule report.
+	unlock()
 	smPolicyNotification := models.Pcf_SMPolCtrl_SmPolicyNotification{
 		ResourceUri:      util.GetResourceUri(models.Nrf_NFMgmt_ServiceName_NPCF_SMPOLICYCONTROL, smPolicyID),
 		SmPolicyDecision: decision,
