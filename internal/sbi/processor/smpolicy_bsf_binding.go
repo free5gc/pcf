@@ -37,9 +37,9 @@ func pcfBindingAddressPatch(before, after *models.Pcf_SMPolCtrl_SmPolicyContextD
 // patchAddress sets the attribute name of patch if the address changed from before to after:
 // to after, or to nil (null) if the address was removed.
 func patchAddress(patch map[string]any, name, before, after string) {
-	switch {
-	case after == before:
-	case after == "":
+	switch after {
+	case before:
+	case "":
 		patch[name] = nil
 	default:
 		patch[name] = after
