@@ -196,9 +196,10 @@ func (s *nbsfService) RegisterPCFBinding(smPolicyData *pcf_context.UeSmPolicyDat
 	return "", fmt.Errorf("unexpected response status: %d", resp.StatusCode)
 }
 
-// UpdatePCFBinding updates existing PCF binding in BSF
+// UpdatePCFBinding updates existing PCF binding in BSF with patch, a PcfBindingPatch as a JSON
+// merge patch (TS 29.521 clause 4.2.5.2): the attributes to change, those set to nil are removed.
 // Returns nil (success) if BSF is not available or bindingId is empty (fallback mode)
-func (s *nbsfService) UpdatePCFBinding(bindingId string, smPolicyData *pcf_context.UeSmPolicyData) error {
+func (s *nbsfService) UpdatePCFBinding(bindingId string, patch map[string]any) error {
 	// Check if BSF is enabled in configuration
 	if !s.isBSFEnabled() {
 		logger.ConsumerLog.Debugf("BSF integration is disabled in configuration")
@@ -217,52 +218,10 @@ func (s *nbsfService) UpdatePCFBinding(bindingId string, smPolicyData *pcf_conte
 		return nil // Return success to continue without BSF
 	}
 
-	// Extract data from policy context for updates
-	ctx := smPolicyData.PolicyContext
-	if ctx == nil {
-		return fmt.Errorf("policy context is nil")
-	}
-
-	// Create patch updates with current context data
-	updates := map[string]interface{}{}
-
-	// Only include non-empty fields for updates
-	if ctx.Ipv4Address != "" {
-		updates["ipv4Addr"] = ctx.Ipv4Address
-	}
-	if ctx.Ipv6AddressPrefix != "" {
-		updates["ipv6Prefix"] = ctx.Ipv6AddressPrefix
-	}
-	if ctx.IpDomain != "" {
-		updates["ipDomain"] = ctx.IpDomain
-	}
-
-	// Add PCF info updates
-	pcfContext := s.consumer.Context()
-	pcfFqdn, pcfIpEndPoints := pcfBindingIdentity(pcfContext)
-	if pcfFqdn != "" {
-		updates["pcfFqdn"] = pcfFqdn
-	}
-	if len(pcfIpEndPoints) > 0 {
-		updates["pcfIpEndPoints"] = pcfIpEndPoints
-	}
-
-	// Marshal updates
-	jsonData, err := json.Marshal(updates)
+	req, err := newPCFBindingPatchRequest(context.Background(), bsfUri, bindingId, patch)
 	if err != nil {
-		return fmt.Errorf("failed to marshal updates: %w", err)
+		return err
 	}
-
-	// Create HTTP request
-	updateURL := fmt.Sprintf("%s/nbsf-management/v1/pcfBindings/%s", bsfUri, bindingId)
-	req, err := http.NewRequestWithContext(context.Background(), "PATCH", updateURL, bytes.NewBuffer(jsonData))
-	if err != nil {
-		return fmt.Errorf("failed to create request: %w", err)
-	}
-
-	// Add headers
-	req.Header.Set("Content-Type", "application/json-patch+json")
-	req.Header.Set("Accept", "application/json")
 
 	// Add the OAuth2 access token for nbsf-management (3GPP TS 33.501 clause 13.4.1)
 	if err = s.setAccessToken(req); err != nil {
@@ -288,6 +247,25 @@ func (s *nbsfService) UpdatePCFBinding(bindingId string, smPolicyData *pcf_conte
 	}
 
 	return fmt.Errorf("unexpected response status: %d", resp.StatusCode)
+}
+
+// newPCFBindingPatchRequest returns the HTTP PATCH request of the Nbsf_Management_Update service
+// operation updating the binding bindingId with patch (TS 29.521 clause 4.2.5.2), encoded as a
+// JSON merge patch (TS 29.521 clause 5.2.2.2, IETF RFC 7396).
+func newPCFBindingPatchRequest(ctx context.Context, bsfUri, bindingId string, patch map[string]any,
+) (*http.Request, error) {
+	jsonData, err := json.Marshal(patch)
+	if err != nil {
+		return nil, fmt.Errorf("failed to marshal updates: %w", err)
+	}
+	updateURL := fmt.Sprintf("%s/nbsf-management/v1/pcfBindings/%s", bsfUri, bindingId)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPatch, updateURL, bytes.NewBuffer(jsonData))
+	if err != nil {
+		return nil, fmt.Errorf("failed to create request: %w", err)
+	}
+	req.Header.Set("Content-Type", "application/merge-patch+json")
+	req.Header.Set("Accept", "application/json")
+	return req, nil
 }
 
 // DeletePCFBinding removes PCF binding from BSF
