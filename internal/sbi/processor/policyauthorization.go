@@ -324,6 +324,10 @@ func (p *Processor) postAppSessCtxProcedure(appSessCtx *models.Pcf_PolAuth_AppSe
 		// Handle Pcc rules
 		precedence := getAvailablePrecedence(smPolicy.PolicyDecision.PccRules)
 		for _, medComp := range ascReqData.MedComponents {
+			if medComp.FStatus == models.Pcf_PolAuth_FlowStatus_REMOVED && len(medComp.MedSubComps) == 0 {
+				// No service data flow to authorize (subclause 5.6.3.12 in TS29514)
+				continue
+			}
 			var pccRule *models.Pcf_SMPolCtrl_PccRule
 			var appID string
 			var routeReq *models.Pcf_PolAuth_AfRoutingRequirement
@@ -335,6 +339,9 @@ func (p *Processor) postAppSessCtxProcedure(appSessCtx *models.Pcf_PolAuth_AppSe
 
 			if medComp.MedSubComps != nil {
 				for _, medSubComp := range medComp.MedSubComps {
+					if flowStatus(&medComp, &medSubComp) == models.Pcf_PolAuth_FlowStatus_REMOVED {
+						continue
+					}
 					if tempPccRule, problemDetail := handleMediaSubComponent(smPolicy,
 						&medComp, &medSubComp, var5qi, &createdRuleIds); problemDetail != nil {
 						return nil, "", problemDetail
@@ -918,6 +925,9 @@ func (p *Processor) HandleModAppSessionContext(
 			}
 			if medComp.MedSubComps != nil {
 				for _, medSubComp := range medComp.MedSubComps {
+					if flowStatus(medComp, &medSubComp) == models.Pcf_PolAuth_FlowStatus_REMOVED {
+						continue
+					}
 					if tempPccRule, problemDetail := handleMediaSubComponent(smPolicy, medComp,
 						&medSubComp, var5qi, nil); problemDetail != nil {
 						c.Set(sbi.IN_PB_DETAILS_CTX_STR, problemDetail.Cause)
@@ -1700,6 +1710,16 @@ func getFlowInfos(comp models.Pcf_PolAuth_MediaComponent) (flows []models.Pcf_SM
 }
 */
 
+// flowStatus returns the fStatus that applies to the service data flows of a media subcomponent: its own, or the
+// one of its media component if it has none (subclauses 5.6.2.7 and 5.6.2.8 in TS29514).
+func flowStatus(comp *models.Pcf_PolAuth_MediaComponent, subComp *models.Pcf_PolAuth_MediaSubComponent,
+) models.Pcf_PolAuth_FlowStatus {
+	if subComp.FStatus != "" {
+		return subComp.FStatus
+	}
+	return comp.FStatus
+}
+
 func getFlowInfos(subComp *models.Pcf_PolAuth_MediaSubComponent) ([]models.Pcf_SMPolCtrl_FlowInformation, error) {
 	var flows []models.Pcf_SMPolCtrl_FlowInformation
 	if subComp.EthfDescs != nil {
@@ -1708,9 +1728,6 @@ func getFlowInfos(subComp *models.Pcf_PolAuth_MediaSubComponent) ([]models.Pcf_S
 	fStatus := subComp.FStatus
 	if subComp.FlowUsage == models.Pcf_PolAuth_FlowUsage_RTCP {
 		fStatus = models.Pcf_PolAuth_FlowStatus_ENABLED
-	}
-	if fStatus == models.Pcf_PolAuth_FlowStatus_REMOVED {
-		return nil, nil
 	}
 	// gate control
 	statusUsage := map[models.Pcf_SMPolCtrl_FlowDirection]bool{
@@ -1780,11 +1797,6 @@ func updateQosInMedComp(qosData models.Pcf_SMPolCtrl_QosData, comp *models.Pcf_P
 	var dlExist bool
 	var ulExist bool
 	updatedQosData := qosData
-	if comp.FStatus == models.Pcf_PolAuth_FlowStatus_REMOVED {
-		updatedQosData.MaxbrDl = ""
-		updatedQosData.MaxbrUl = ""
-		return updatedQosData, ulExist, dlExist
-	}
 	maxBwUl := 0.0
 	maxBwDl := 0.0
 	minBwUl := 0.0
@@ -1909,11 +1921,6 @@ func updateQosInMedSubComp(qosData *models.Pcf_SMPolCtrl_QosData, comp *models.P
 	subsComp *models.Pcf_PolAuth_MediaSubComponent,
 ) (updatedQosData models.Pcf_SMPolCtrl_QosData, ulExist, dlExist bool) {
 	updatedQosData = *qosData
-	if comp.FStatus == models.Pcf_PolAuth_FlowStatus_REMOVED {
-		updatedQosData.MaxbrDl = ""
-		updatedQosData.MaxbrUl = ""
-		return updatedQosData, ulExist, dlExist
-	}
 	maxBwUl := 0.0
 	maxBwDl := 0.0
 	minBwUl := 0.0
@@ -2048,7 +2055,10 @@ func removeMediaComp(appSession *pcf_context.AppSessionData, compN string,
 		if comp.MedSubComps != nil {
 			for fNum := range comp.MedSubComps {
 				key := fmt.Sprintf("%s-%s", compN, fNum)
-				pccRuleID := idMaps[key]
+				pccRuleID, exist := idMaps[key]
+				if !exist {
+					continue // e.g. it is REMOVED already
+				}
 				err := smPolicy.RemovePccRule(pccRuleID, deleted)
 				if err != nil {
 					logger.PolicyAuthLog.Warn(err.Error())
@@ -2056,8 +2066,7 @@ func removeMediaComp(appSession *pcf_context.AppSessionData, compN string,
 				delete(appSession.RelatedPccRuleIds, key)
 				delete(appSession.PccRuleIdMapToCompId, pccRuleID)
 			}
-		} else {
-			pccRuleID := idMaps[compN]
+		} else if pccRuleID, exist := idMaps[compN]; exist {
 			err := smPolicy.RemovePccRule(pccRuleID, deleted)
 			if err != nil {
 				logger.PolicyAuthLog.Warn(err.Error())

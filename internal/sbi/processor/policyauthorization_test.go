@@ -6,14 +6,18 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/gin-gonic/gin"
+	"github.com/sirupsen/logrus"
+	logrustest "github.com/sirupsen/logrus/hooks/test"
 	"github.com/stretchr/testify/require"
 
 	"github.com/free5gc/openapi/models"
 	pcf_context "github.com/free5gc/pcf/internal/context"
+	"github.com/free5gc/pcf/internal/logger"
 )
 
 type modAppSessionTestPCF struct {
@@ -601,5 +605,136 @@ func TestConcurrentMediaAndSubscriptionUpdates(t *testing.T) {
 		id := session.RelatedPccRuleIds[key]
 		require.NotNil(t, policy.PolicyDecision.PccRules[id])
 		require.Equal(t, key, session.PccRuleIdMapToCompId[id])
+	}
+}
+
+// createMediaTestSession creates an AF session with medComponents (JSON) on an SM policy without PCC
+// rules.
+func createMediaTestSession(t *testing.T, afAppID, medComponents string) (*Processor, *pcf_context.AppSessionData) {
+	t.Helper()
+	gin.SetMode(gin.TestMode)
+	const supi, address = "imsi-208930000000077", "10.60.0.77"
+	pcfCtx := pcf_context.GetSelf()
+	ue, err := pcfCtx.NewPCFUe(supi)
+	require.NoError(t, err)
+	t.Cleanup(func() { pcfCtx.UePool.Delete(supi) })
+	ue.StoreSmPolicy(supi+"-1", &pcf_context.UeSmPolicyData{
+		PcfUe:                  ue,
+		AppSessions:            make(map[string]bool),
+		PackFiltMapToPccRuleId: make(map[string]string),
+		PolicyContext:          &models.Pcf_SMPolCtrl_SmPolicyContextData{PduSessionId: 1, Ipv4Address: address},
+		PolicyDecision:         &models.Pcf_SMPolCtrl_SmPolicyDecision{},
+		PccRuleIdGenerator:     1,
+	})
+
+	request := &models.Pcf_PolAuth_AppSessionContextReqData{UeIpv4: address, AfAppId: afAppID, SuppFeat: "0"}
+	require.NoError(t, json.Unmarshal([]byte(medComponents), &request.MedComponents))
+	p := &Processor{PCF: &modAppSessionTestPCF{ctx: pcfCtx}}
+	_, location, problem := p.postAppSessCtxProcedure(&models.Pcf_PolAuth_AppSessionContext{AscReqData: request})
+	require.Nil(t, problem)
+	id := location[strings.LastIndex(location, "/")+1:]
+	t.Cleanup(func() { pcfCtx.AppSessionPool.Delete(id) })
+	session, ok := pcfCtx.AppSessionPool.Load(id)
+	require.True(t, ok)
+	return p, session.(*pcf_context.AppSessionData)
+}
+
+// testRemovedVideo is media component 1 (JSON), a video media line with port 0.
+const testRemovedVideo = `"1":{"medCompN":1,"medType":"VIDEO","fStatus":"REMOVED"}`
+
+// testAudioComponent is media component 2 for audio (JSON), with a media subcomponent for RTP and one
+// for RTCP with rtcpStatus. An empty status is the same as none.
+func testAudioComponent(fStatus, rtcpStatus string) string {
+	return fmt.Sprintf(`"2":{"medCompN":2,"medType":"AUDIO","fStatus":%q,"marBwUl":"64 Kbps","marBwDl":"64 Kbps",`+
+		`"medSubComps":{"1":{"fNum":1,"fDescs":["permit out 17 from 10.100.200.50 5200 to 10.60.0.77 5200"]},`+
+		`"2":{"fNum":2,"flowUsage":"RTCP","fStatus":%q,`+
+		`"fDescs":["permit out 17 from 10.100.200.50 5201 to 10.60.0.77 5201"]}}}`,
+		fStatus, rtcpStatus)
+}
+
+// requireMediaRules checks that the media subcomponents keys, and no others, have a PCC rule with a flow and a
+// maximum bit rate.
+func requireMediaRules(t *testing.T, session *pcf_context.AppSessionData, keys ...string) {
+	t.Helper()
+	decision := session.SmPolicyData.PolicyDecision
+	require.Len(t, decision.PccRules, len(keys))
+	require.Len(t, session.RelatedPccRuleIds, len(keys))
+	for _, key := range keys {
+		rule := decision.PccRules[session.RelatedPccRuleIds[key]]
+		require.NotNil(t, rule, key)
+		require.Len(t, rule.FlowInfos, 1)
+		require.Len(t, rule.RefQosData, 1)
+		require.NotEmpty(t, decision.QosDecs[rule.RefQosData[0]].MaxbrDl)
+	}
+}
+
+// TS 29.514 clause 5.6.3.12: a media component or subcomponent with fStatus REMOVED, e.g. for an SDP
+// media line with port 0 (TS 29.513 table 7.2.3-1), has no service data flow and gets no PCC rule. The
+// fStatus of a media subcomponent takes precedence over the one of its media component (clause 5.6.2.8).
+func TestCreateAppSessionWithRemovedMedia(t *testing.T) {
+	for name, tc := range map[string]struct {
+		medComponents string
+		rules         []string
+	}{
+		"component and subcomponent":  {testRemovedVideo + "," + testAudioComponent("ENABLED", "REMOVED"), []string{"2-1"}},
+		"component, one flow enabled": {testRemovedVideo + "," + testAudioComponent("REMOVED", "ENABLED"), []string{"2-2"}},
+		"all components":              {testRemovedVideo + "," + testAudioComponent("REMOVED", ""), nil},
+	} {
+		for _, afAppID := range []string{"", "app-test"} {
+			t.Run(fmt.Sprintf("%s, afAppId %q", name, afAppID), func(t *testing.T) {
+				_, session := createMediaTestSession(t, afAppID, "{"+tc.medComponents+"}")
+				requireMediaRules(t, session, tc.rules...)
+			})
+		}
+	}
+}
+
+// modifyMediaTestSession sends a PATCH with medComponents (JSON) for session.
+func modifyMediaTestSession(t *testing.T, p *Processor, session *pcf_context.AppSessionData, medComponents string) {
+	t.Helper()
+	var update models.Pcf_PolAuth_AppSessionContextUpdateData
+	require.NoError(t, json.Unmarshal([]byte(`{"medComponents":{`+medComponents+`}}`), &update))
+	w := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(w)
+	p.HandleModAppSessionContext(c, session.AppSessionId, update)
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+}
+
+// A PATCH with fStatus REMOVED removes the PCC rules of the media component or subcomponent, also if
+// it repeats the flow descriptions.
+func TestModifyAppSessionRemovesMedia(t *testing.T) {
+	for name, tc := range map[string]struct {
+		component string
+		rules     []string
+	}{
+		"component":                   {testAudioComponent("REMOVED", ""), nil},
+		"component, one flow enabled": {testAudioComponent("REMOVED", "ENABLED"), []string{"2-2"}},
+		"subcomponent":                {testAudioComponent("ENABLED", "REMOVED"), []string{"2-1"}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			p, session := createMediaTestSession(t, "", `{`+testAudioComponent("ENABLED", "ENABLED")+`}`)
+			requireMediaRules(t, session, "2-1", "2-2")
+			modifyMediaTestSession(t, p, session, tc.component)
+			requireMediaRules(t, session, tc.rules...)
+		})
+	}
+}
+
+// A rejected SDP media line stays in all later offers and answers, so an AF repeats a removed media component
+// in each PATCH. It has no PCC rule to remove, and that is nothing to warn about.
+func TestModifyAppSessionRepeatsRemovedMedia(t *testing.T) {
+	log := logger.PolicyAuthLog.Logger
+	hooks := log.ReplaceHooks(make(logrus.LevelHooks))
+	t.Cleanup(func() { log.ReplaceHooks(hooks) })
+	hook := logrustest.NewLocal(log)
+
+	medComponents := testRemovedVideo + "," + testAudioComponent("ENABLED", "REMOVED")
+	p, session := createMediaTestSession(t, "", "{"+medComponents+"}")
+	for range 2 {
+		modifyMediaTestSession(t, p, session, medComponents)
+		requireMediaRules(t, session, "2-1")
+	}
+	for _, entry := range hook.AllEntries() {
+		require.NotContains(t, entry.Message, "can't find the pccRuleId")
 	}
 }
