@@ -77,7 +77,10 @@ func TestConcurrentAMPolicyLifecycle(t *testing.T) {
 			if pd != nil {
 				t.Errorf("update failed: %+v", pd)
 			}
-			if ue.FindAMPolicy(request.AccessType, request.ServingPlmn) == nil {
+			ue.AMPolicyMu.RLock()
+			stored := ue.AMPolicyData[id]
+			ue.AMPolicyMu.RUnlock()
+			if stored == nil {
 				t.Error("missing AM policy")
 			}
 			c, _ = gin.CreateTestContext(httptest.NewRecorder())

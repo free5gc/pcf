@@ -511,25 +511,6 @@ func DecreaseRamainBitRateToZero(remainBitRate *float64) string {
 	return ""
 }
 
-// returns AM Policy which AccessType and plmnId match
-func (ue *UeContext) FindAMPolicy(anType models.AccessType, plmnId *models.PlmnIdNid) *UeAMPolicyData {
-	if ue == nil || plmnId == nil {
-		return nil
-	}
-	ue.AMPolicyMu.RLock()
-	defer ue.AMPolicyMu.RUnlock()
-	for _, amPolicy := range ue.AMPolicyData {
-		if amPolicy == nil || amPolicy.ServingPlmn == nil {
-			logger.CtxLog.Warnln("AM Policy or ServingPlmn is nil")
-			continue
-		}
-		if amPolicy.AccessType == anType && reflect.DeepEqual(*amPolicy.ServingPlmn, *plmnId) {
-			return amPolicy
-		}
-	}
-	return nil
-}
-
 // Return App Session Id with format "ue.Supi-%d" which be allocated
 func (ue *UeContext) AllocUeAppSessionId(context *PCFContext) string {
 	var allocID int64
