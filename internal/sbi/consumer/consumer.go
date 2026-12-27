@@ -78,8 +78,8 @@ func (c *Consumer) RegisterPCFBinding(smPolicyData *pcf_context.UeSmPolicyData) 
 	return c.nbsfService.RegisterPCFBinding(smPolicyData)
 }
 
-func (c *Consumer) UpdatePCFBinding(bindingId string, smPolicyData *pcf_context.UeSmPolicyData) error {
-	return c.nbsfService.UpdatePCFBinding(bindingId, smPolicyData)
+func (c *Consumer) UpdatePCFBinding(bindingId string, patch map[string]any) error {
+	return c.nbsfService.UpdatePCFBinding(bindingId, patch)
 }
 
 func (c *Consumer) DeletePCFBinding(bindingId string) error {

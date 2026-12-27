@@ -876,14 +876,19 @@ func (p *Processor) HandleUpdateSmPolicyContextRequest(
 		// SMF notice PCF "ipv4Address" & ipv6AddressPrefix (always)
 		case models.Pcf_SMPolCtrl_PolicyControlRequestTrigger_UE_IP_CH:
 			// TODO: Decide new Session Rule / Pcc rule
-			if request.RelIpv4Address == smPolicyContext.Ipv4Address {
+			if request.RelIpv4Address != "" && request.RelIpv4Address == smPolicyContext.Ipv4Address {
 				smPolicyContext.Ipv4Address = ""
+				// The IPv4 address domain goes with the released IPv4 address
+				smPolicyContext.IpDomain = ""
 			}
 			if request.RelIpv6AddressPrefix == smPolicyContext.Ipv6AddressPrefix {
 				smPolicyContext.Ipv6AddressPrefix = ""
 			}
 			if request.Ipv4Address != "" {
 				smPolicyContext.Ipv4Address = request.Ipv4Address
+				if request.IpDomain != "" {
+					smPolicyContext.IpDomain = request.IpDomain
+				}
 			}
 			if request.Ipv6AddressPrefix != "" {
 				smPolicyContext.Ipv6AddressPrefix = request.Ipv6AddressPrefix
@@ -1052,6 +1057,8 @@ func (p *Processor) HandleUpdateSmPolicyContextRequest(
 			decisionChanged = !decisionBefore.equal(after)
 		}
 	}
+	// The UE address information changed by the triggers, for the PCF binding in the BSF
+	bindingUpdate := pcfBindingUpdateOf(smPolicy, staged)
 	smPolicy.CommitUpdate(staged, decisionChanged)
 	// handleRuleReports acquires ReportsMu itself and can notify AFs.
 	unlock()
@@ -1065,15 +1072,7 @@ func (p *Processor) HandleUpdateSmPolicyContextRequest(
 	// as they go on modifying the SM policy.
 	defer resumeDeletions()
 
-	// Update PCF binding in BSF if binding ID exists and context has relevant changes
-	if smPolicy.BsfBindingId != "" {
-		if err := p.Consumer().UpdatePCFBinding(smPolicy.BsfBindingId, smPolicy); err != nil {
-			logger.SmPolicyLog.Warnf("Failed to update PCF binding in BSF: %v", err)
-			// Continue with policy update even if BSF update fails
-		} else {
-			logger.SmPolicyLog.Infof("Successfully updated PCF binding in BSF: %s", smPolicy.BsfBindingId)
-		}
-	}
+	p.updatePCFBinding(smPolicy, bindingUpdate)
 
 	logger.SmPolicyLog.Tracef("SMPolicy smPolicyID[%s] Update", smPolicyId)
 	// Encoded under ReportsMu, as N5 or influence data notifications may be changing the policy
