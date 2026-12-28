@@ -38,9 +38,11 @@ var (
 	PDU_SESSION_NOT_AVAILABLE                    = "PDU_SESSION_NOT_AVAILABLE"
 	APPLICATION_SESSION_CONTEXT_NOT_FOUND        = "APPLICATION_SESSION_CONTEXT_NOT_FOUND"
 	INSUFFICIENT_RESOURCES                       = "INSUFFICIENT_RESOURCES"
+	SYSTEM_FAILURE                               = "SYSTEM_FAILURE"
 	ERROR_IDGENERATOR                            = "ERROR_IDGENERATOR"
 	PcpErrHttpStatusMap                          = map[string]int32{
 		INSUFFICIENT_RESOURCES:                       http.StatusInternalServerError,
+		SYSTEM_FAILURE:                               http.StatusInternalServerError,
 		ERROR_REQUEST_PARAMETERS:                     http.StatusBadRequest,
 		USER_UNKNOWN:                                 http.StatusBadRequest,
 		ERROR_INITIAL_PARAMETERS:                     http.StatusBadRequest,
@@ -146,8 +148,12 @@ func Convert(bytes int64) (DateRate string) {
 
 // Return ProblemDatail, errString represent Detail, cause represent Cause of the fields
 func GetProblemDetail(errString, cause string) models.ProblemDetails {
+	status, ok := PcpErrHttpStatusMap[cause]
+	if !ok { // gin ignores the status 0 and would answer 200 OK
+		status = http.StatusInternalServerError
+	}
 	return models.ProblemDetails{
-		Status: PcpErrHttpStatusMap[cause],
+		Status: status,
 		Detail: errString,
 		Cause:  cause,
 	}

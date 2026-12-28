@@ -75,7 +75,7 @@ func amCreateFixtureWithAMF(
 			amf(w, r)
 			return
 		}
-		if !strings.HasSuffix(r.URL.Path, "/am-data") {
+		if !strings.HasSuffix(r.URL.Path, "/am-data") && !strings.HasSuffix(r.URL.Path, "/sm-data") {
 			t.Errorf("unexpected request %s", r.URL.Path)
 		}
 		udr(w, r)
