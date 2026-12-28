@@ -9,6 +9,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/mohae/deepcopy"
 
+	"github.com/free5gc/openapi"
 	"github.com/free5gc/openapi/models"
 	"github.com/free5gc/openapi/nrf/NFDisc"
 	"github.com/free5gc/openapi/udr/DR"
@@ -107,7 +108,7 @@ func (p *Processor) HandleUpdateBDTPolicyContextProcedure(
 			if err != nil {
 				logger.BdtPolicyLog.Warnf("UDR Put BdtDate error[%s]", err.Error())
 				c.Set(sbi.IN_PB_DETAILS_CTX_STR, "UDR Put BdtDate error")
-				c.JSON(http.StatusInternalServerError, err.Error())
+				c.JSON(http.StatusInternalServerError, openapi.ProblemDetailsSystemFailure(err.Error()))
 				return
 			} else if pd != nil {
 				logger.BdtPolicyLog.Warnf("UDR Put BdtDate fault[%s]", pd.Detail)
@@ -243,7 +244,7 @@ func (p *Processor) HandleCreateBDTPolicyContextRequest(
 	if err != nil {
 		logger.BdtPolicyLog.Warnf("UDR Put BdtDate error[%s]", err.Error())
 		c.Set(sbi.IN_PB_DETAILS_CTX_STR, "UDR Put BdtDate error")
-		c.JSON(http.StatusInternalServerError, err.Error())
+		c.JSON(http.StatusInternalServerError, openapi.ProblemDetailsSystemFailure(err.Error()))
 		return
 	} else if problemDetails != nil {
 		logger.BdtPolicyLog.Warnf("UDR Put BdtDate fault[%s]", problemDetails.Detail)
