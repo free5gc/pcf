@@ -24,18 +24,31 @@ import (
 	"github.com/free5gc/util/serviceuri"
 )
 
+const (
+	// bsfWait is how long an SM policy procedure waits for the BSF before it goes on without it. The AMF waits
+	// 10 s for a PDU session, and up to three BSF requests run in that time: the PCF removes the binding of an
+	// old session with the same ID, the SMF queries, the PCF registers the new binding.
+	bsfWait = 2 * time.Second
+
+	// bsfBackgroundTimeout is when the PCF gives up a request, or the repetition of a failed deletion, that no
+	// procedure waits for any more.
+	bsfBackgroundTimeout = time.Minute
+
+	bsfRetryInterval = 5 * time.Second
+)
+
 type nbsfService struct {
 	consumer *Consumer
 
-	httpClientMu sync.RWMutex
+	httpClientMu sync.Mutex
 	httpClient   *http.Client
 }
 
 func (s *nbsfService) getHTTPClient() *http.Client {
-	s.httpClientMu.RLock()
-	defer s.httpClientMu.RUnlock()
+	s.httpClientMu.Lock()
+	defer s.httpClientMu.Unlock()
 	if s.httpClient == nil {
-		s.httpClient = &http.Client{Transport: &http.Transport{
+		s.httpClient = &http.Client{Timeout: bsfBackgroundTimeout, Transport: &http.Transport{
 			Proxy:                 http.ProxyFromEnvironment,
 			DialContext:           (&net.Dialer{Timeout: 30 * time.Second, KeepAlive: 30 * time.Second}).DialContext,
 			ForceAttemptHTTP2:     true,
@@ -48,6 +61,24 @@ func (s *nbsfService) getHTTPClient() *http.Client {
 		}}
 	}
 	return s.httpClient
+}
+
+// waitForBSF runs request, which sends a request to the BSF, and waits for it for at most bsfWait. The request goes on
+// after that, because the BSF could still carry out one that the PCF cancels. what describes it in the log.
+func waitForBSF(what string, request func() error) error {
+	done := make(chan error, 1)
+	go func() { done <- request() }()
+	select {
+	case err := <-done:
+		return err
+	case <-time.After(bsfWait):
+		go func() {
+			if err := <-done; err != nil {
+				logger.ConsumerLog.Warnf("Late failure to %s: %v", what, err)
+			}
+		}()
+		return fmt.Errorf("no response within %v, going on in the background", bsfWait)
+	}
 }
 
 // isBSFEnabled checks if BSF integration is enabled in configuration
@@ -104,24 +135,35 @@ func pcfBindingIdentity(ctx *pcf_context.PCFContext) (string, []models.Nrf_NFMgm
 }
 
 // RegisterPCFBinding registers PCF binding for a PDU session context
-// Returns empty string and no error if BSF is not available (fallback mode)
-func (s *nbsfService) RegisterPCFBinding(smPolicyData *pcf_context.UeSmPolicyData) (string, error) {
+// Returns no error if BSF is not available (fallback mode)
+func (s *nbsfService) RegisterPCFBinding(smPolicyData *pcf_context.UeSmPolicyData) error {
 	// Check if BSF is enabled in configuration
 	if !s.isBSFEnabled() {
 		logger.ConsumerLog.Debugf("BSF integration is disabled in configuration")
-		return "", nil
+		return nil
 	}
 
+	if smPolicyData.PolicyContext == nil {
+		return fmt.Errorf("policy context is nil")
+	}
+	ctx := *smPolicyData.PolicyContext // the SM policy can change while the registration is running
+
+	binding := &pcf_context.BsfBinding{Done: make(chan struct{})}
+	smPolicyData.BsfBinding = binding
+	what := fmt.Sprintf("register PCF binding in BSF for SUPI: %s, DNN: %s", ctx.Supi, ctx.Dnn)
+	return waitForBSF(what, func() (err error) {
+		defer close(binding.Done)
+		binding.ID, err = s.registerBinding(&ctx)
+		return err
+	})
+}
+
+// registerBinding returns the ID of the new binding, or an empty string and no error if BSF is not available
+func (s *nbsfService) registerBinding(ctx *models.Pcf_SMPolCtrl_SmPolicyContextData) (string, error) {
 	bsfUri, err := s.BSFSelection()
 	if err != nil {
 		logger.ConsumerLog.Warnf("BSF selection failed, continuing without BSF integration: %v", err)
 		return "", nil // Return success with empty binding ID to continue without BSF
-	}
-
-	// Extract data from policy context
-	ctx := smPolicyData.PolicyContext
-	if ctx == nil {
-		return "", fmt.Errorf("policy context is nil")
 	}
 
 	// Get PCF service information
@@ -197,14 +239,19 @@ func (s *nbsfService) RegisterPCFBinding(smPolicyData *pcf_context.UeSmPolicyDat
 }
 
 // UpdatePCFBinding updates existing PCF binding in BSF
-// Returns nil (success) if BSF is not available or bindingId is empty (fallback mode)
-func (s *nbsfService) UpdatePCFBinding(bindingId string, smPolicyData *pcf_context.UeSmPolicyData) error {
-	// Check if BSF is enabled in configuration
-	if !s.isBSFEnabled() {
-		logger.ConsumerLog.Debugf("BSF integration is disabled in configuration")
-		return nil
+// Returns nil (success) if BSF is not available or there is no binding (fallback mode)
+func (s *nbsfService) UpdatePCFBinding(smPolicyData *pcf_context.UeSmPolicyData) error {
+	if smPolicyData.PolicyContext == nil {
+		return fmt.Errorf("policy context is nil")
 	}
+	binding, ctx := smPolicyData.BsfBinding, *smPolicyData.PolicyContext
+	return waitForBSF("update PCF binding in BSF for SUPI: "+ctx.Supi, func() error {
+		<-binding.Done
+		return s.updateBinding(binding.ID, &ctx)
+	})
+}
 
+func (s *nbsfService) updateBinding(bindingId string, ctx *models.Pcf_SMPolCtrl_SmPolicyContextData) error {
 	// If no binding ID, skip BSF update (fallback mode)
 	if bindingId == "" {
 		logger.ConsumerLog.Debugf("No BSF binding ID provided, skipping BSF update")
@@ -215,12 +262,6 @@ func (s *nbsfService) UpdatePCFBinding(bindingId string, smPolicyData *pcf_conte
 	if err != nil {
 		logger.ConsumerLog.Warnf("BSF selection failed, skipping BSF update: %v", err)
 		return nil // Return success to continue without BSF
-	}
-
-	// Extract data from policy context for updates
-	ctx := smPolicyData.PolicyContext
-	if ctx == nil {
-		return fmt.Errorf("policy context is nil")
 	}
 
 	// Create patch updates with current context data
@@ -291,14 +332,31 @@ func (s *nbsfService) UpdatePCFBinding(bindingId string, smPolicyData *pcf_conte
 }
 
 // DeletePCFBinding removes PCF binding from BSF
-// Returns nil (success) if BSF is not available or bindingId is empty (fallback mode)
-func (s *nbsfService) DeletePCFBinding(bindingId string) error {
-	// Check if BSF is enabled in configuration
-	if !s.isBSFEnabled() {
-		logger.ConsumerLog.Debugf("BSF integration is disabled in configuration")
-		return nil
-	}
+// Returns nil (success) if there is no binding (fallback mode)
+func (s *nbsfService) DeletePCFBinding(binding *pcf_context.BsfBinding) error {
+	return waitForBSF("delete PCF binding from BSF", func() error {
+		<-binding.Done
+		err := s.deleteBinding(binding.ID)
+		if err != nil {
+			go s.deleteBindingLater(binding.ID)
+		}
+		return err
+	})
+}
 
+// deleteBindingLater repeats a failed deletion for a while: the SM policy is gone, so nobody else would do it.
+func (s *nbsfService) deleteBindingLater(bindingId string) {
+	var err error
+	for start := time.Now(); time.Since(start) < bsfBackgroundTimeout; {
+		time.Sleep(bsfRetryInterval)
+		if err = s.deleteBinding(bindingId); err == nil {
+			return
+		}
+	}
+	logger.ConsumerLog.Errorf("PCF binding %s may be left in the BSF: %v", bindingId, err)
+}
+
+func (s *nbsfService) deleteBinding(bindingId string) error {
 	// If no binding ID, skip BSF deletion (fallback mode)
 	if bindingId == "" {
 		logger.ConsumerLog.Debugf("No BSF binding ID provided, skipping BSF deletion")
@@ -307,8 +365,7 @@ func (s *nbsfService) DeletePCFBinding(bindingId string) error {
 
 	bsfUri, err := s.BSFSelection()
 	if err != nil {
-		logger.ConsumerLog.Warnf("BSF selection failed, skipping BSF deletion: %v", err)
-		return nil // Return success to continue without BSF
+		return fmt.Errorf("BSF selection failed: %w", err) // the NRF can list the BSF again later
 	}
 
 	// Create HTTP request
@@ -327,7 +384,6 @@ func (s *nbsfService) DeletePCFBinding(bindingId string) error {
 	client := s.getHTTPClient()
 	resp, err := client.Do(req)
 	if err != nil {
-		logger.ConsumerLog.Errorf("Failed to delete PCF binding from BSF: %v", err)
 		return err
 	}
 	defer func() {

@@ -74,14 +74,14 @@ func NewConsumer(pcf pcf) (*Consumer, error) {
 }
 
 // BSF Service Methods
-func (c *Consumer) RegisterPCFBinding(smPolicyData *pcf_context.UeSmPolicyData) (string, error) {
+func (c *Consumer) RegisterPCFBinding(smPolicyData *pcf_context.UeSmPolicyData) error {
 	return c.nbsfService.RegisterPCFBinding(smPolicyData)
 }
 
-func (c *Consumer) UpdatePCFBinding(bindingId string, smPolicyData *pcf_context.UeSmPolicyData) error {
-	return c.nbsfService.UpdatePCFBinding(bindingId, smPolicyData)
+func (c *Consumer) UpdatePCFBinding(smPolicyData *pcf_context.UeSmPolicyData) error {
+	return c.nbsfService.UpdatePCFBinding(smPolicyData)
 }
 
-func (c *Consumer) DeletePCFBinding(bindingId string) error {
-	return c.nbsfService.DeletePCFBinding(bindingId)
+func (c *Consumer) DeletePCFBinding(binding *pcf_context.BsfBinding) error {
+	return c.nbsfService.DeletePCFBinding(binding)
 }

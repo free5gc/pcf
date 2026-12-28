@@ -114,7 +114,14 @@ type UeSmPolicyData struct {
 	TrafficInfluence *TrafficInfluenceState
 	SubscriptionID   string
 	// BSF Integration
-	BsfBindingId string
+	BsfBinding *BsfBinding // nil if the BSF is not enabled
+}
+
+// BsfBinding is the binding of an SM policy at the BSF. An SM policy procedure waits for the BSF only for a short
+// time, so the registration can still be running afterwards.
+type BsfBinding struct {
+	Done chan struct{} // closed when the registration has ended
+	ID   string        // set before Done is closed; empty if the registration failed
 }
 
 // Caller must hold AMPolicyMu while creating and initializing the policy.
