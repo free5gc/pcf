@@ -2,16 +2,20 @@ package service
 
 import (
 	"context"
+	"fmt"
 	"io"
 	"os"
 	"runtime/debug"
 	"sync"
+	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/sirupsen/logrus"
 
 	"github.com/free5gc/openapi"
 	pcf_context "github.com/free5gc/pcf/internal/context"
+	"github.com/free5gc/pcf/internal/db"
+	"github.com/free5gc/pcf/internal/db/dbfactory"
 	"github.com/free5gc/pcf/internal/logger"
 	"github.com/free5gc/pcf/internal/sbi"
 	"github.com/free5gc/pcf/internal/sbi/consumer"
@@ -27,6 +31,7 @@ var PCF *PcfApp
 var _ app.App = &PcfApp{}
 
 type PcfApp struct {
+	store db.PcfDbOperation
 	app.App
 	cfg    *factory.Config
 	pcfCtx *pcf_context.PCFContext
@@ -69,8 +74,32 @@ func NewApp(
 	}
 	pcf.consumer = consumer
 
+	dbConfig, err := cfg.Configuration.DatabaseConfig()
+	if err != nil {
+		pcf.cancel()
+		return nil, err
+	}
+	dbCtx, stop := context.WithTimeout(pcf.ctx, 15*time.Second)
+	defer stop()
+	if pcf.store, err = dbfactory.Open(dbCtx, dbConfig); err != nil {
+		pcf.cancel()
+		return nil, fmt.Errorf("initialize PCF database: %w", err)
+	}
+
+	initialized := false
+	defer func() {
+		if !initialized {
+			closeCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			if err := pcf.store.Close(closeCtx); err != nil {
+				logger.InitLog.Errorf("close PCF database: %v", err)
+			}
+			pcf.cancel()
+		}
+	}()
+
 	// processor
-	p, err := processor.NewProcessor(pcf)
+	p, err := processor.NewProcessor(pcf, pcf.store)
 	if err != nil {
 		return pcf, err
 	}
@@ -91,6 +120,7 @@ func NewApp(
 	}
 
 	PCF = pcf
+	initialized = true
 
 	return pcf, nil
 }
@@ -177,6 +207,13 @@ func (a *PcfApp) SetReportCaller(reportCaller bool) {
 }
 
 func (a *PcfApp) Start() {
+	defer func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if err := a.store.Close(ctx); err != nil {
+			logger.MainLog.Errorf("close PCF database: %v", err)
+		}
+	}()
 	logger.InitLog.Infoln("Server started")
 	a.wg.Add(1)
 	go a.listenShutdownEvent()
