@@ -37,9 +37,6 @@ func buildURSPRule(precedence uint8, snssai ie.SNSSAI, dnn string) ([]byte, erro
 	if err != nil {
 		return nil, err
 	}
-	// TS 24.501 9.11.2.8 "Length of S-NSSAI contents" octet precedes SST/SD inside the
-	// S-NSSAI value field that the route selection component (below) wraps again.
-	snssaiValue := append([]byte{byte(len(snssaiRaw))}, snssaiRaw...)
 
 	dnnRaw, err := (&ie.DNN{Value: dnn}).MarshalBinary()
 	if err != nil {
@@ -47,8 +44,8 @@ func buildURSPRule(precedence uint8, snssai ie.SNSSAI, dnn string) ([]byte, erro
 	}
 
 	var rsdContents []byte
-	rsdContents = append(rsdContents, rsdComponentSNSSAI, byte(len(snssaiValue)))
-	rsdContents = append(rsdContents, snssaiValue...)
+	rsdContents = append(rsdContents, rsdComponentSNSSAI, byte(len(snssaiRaw)))
+	rsdContents = append(rsdContents, snssaiRaw...)
 	rsdContents = append(rsdContents, rsdComponentDNN, byte(len(dnnRaw)))
 	rsdContents = append(rsdContents, dnnRaw...)
 

@@ -19,7 +19,7 @@ type fakePCF struct {
 	ctx *pcf_context.PCFContext
 }
 
-func (f *fakePCF) SetLogEnable(enable bool)         {}
+func (f *fakePCF) SetLogEnable(enable bool)          {}
 func (f *fakePCF) SetLogLevel(level string)          {}
 func (f *fakePCF) SetReportCaller(reportCaller bool) {}
 func (f *fakePCF) Start()                            {}

@@ -18,23 +18,23 @@ func TestBuildStaticSliceSteeringURSPCommand(t *testing.T) {
 
 	want := []byte{
 		0x01, 0x01, // PTI, MANAGE UE POLICY COMMAND message identity
-		0x00, 0x2B, // length of UE policy section management list contents (43)
-		0x00, 0x29, // length of UE policy section management sublist (41)
+		0x00, 0x2A, // length of UE policy section management list contents (42)
+		0x00, 0x28, // length of UE policy section management sublist (40)
 		0x00, 0xF1, 0x10, // PLMN 001/01 (MCC digit2|digit1, MNC digit3|MCC digit3, MNC digit2|digit1)
-		0x00, 0x24, // instruction contents length (36)
+		0x00, 0x23, // instruction contents length (35)
 		0x00, 0x01, // UPSC = 1
-		0x00, 0x20, // UE policy part contents length (32)
+		0x00, 0x1F, // UE policy part contents length (31)
 		0x01,       // UE policy part type = URSP
-		0x00, 0x1D, // length of URSP rule (29)
+		0x00, 0x1C, // length of URSP rule (28)
 		0x00,       // precedence value of URSP rule
 		0x00, 0x01, // length of traffic descriptor (1)
 		0x01,       // traffic descriptor component type = match-all
-		0x00, 0x17, // length of route selection descriptor list (23)
-		0x00, 0x15, // length of route selection descriptor (21)
+		0x00, 0x16, // length of route selection descriptor list (22)
+		0x00, 0x14, // length of route selection descriptor (20)
 		0x00,       // precedence value of route selection descriptor
-		0x00, 0x12, // length of route selection descriptor contents (18)
-		0x02, 0x05, // S-NSSAI component type, S-NSSAI length field (5)
-		0x04, 0x01, 0x00, 0x00, 0x01, // length of S-NSSAI contents (4), SST=1, SD=000001
+		0x00, 0x11, // length of route selection descriptor contents (17)
+		0x02, 0x04, // S-NSSAI component type, S-NSSAI length field (4)
+		0x01, 0x00, 0x00, 0x01, // SST=1, SD=000001
 		0x04, 0x09, // DNN component type, DNN length field (9)
 		0x08, 'i', 'n', 't', 'e', 'r', 'n', 'e', 't', // APN label length (8) + "internet"
 	}
