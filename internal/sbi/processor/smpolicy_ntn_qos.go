@@ -22,3 +22,9 @@ const (
 func isNtnSlice(slice *models.Snssai, dnn string) bool {
 	return slice != nil && slice.Sst == ntnSliceSst && slice.Sd == ntnSliceSd && dnn == ntnSliceDnn
 }
+
+// needsNtnDefault5Qi also covers a reported GEO backhaul, the one satellite category Note 17 of
+// TS 23.501 Table 5.7.4-1 names for 5QI 10; other categories keep the subscribed default.
+func needsNtnDefault5Qi(slice *models.Snssai, dnn string, backhaul models.SatelliteBackhaulCategory) bool {
+	return backhaul == models.SatelliteBackhaulCategory_GEO || isNtnSlice(slice, dnn)
+}

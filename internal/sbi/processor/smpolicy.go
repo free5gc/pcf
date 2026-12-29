@@ -191,7 +191,7 @@ func (p *Processor) HandleCreateSmPolicyRequest(
 	defQos := request.SubsDefQos
 	if defQos != nil {
 		var5qi := defQos.Var5qi
-		if isNtnSlice(request.SliceInfo, request.Dnn) {
+		if needsNtnDefault5Qi(request.SliceInfo, request.Dnn, request.SatBackhaulCategory) {
 			var5qi = ntnDefault5Qi
 		}
 		sessRule.AuthDefQos = &models.Pcf_SMPolCtrl_AuthorizedDefaultQos{

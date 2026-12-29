@@ -30,3 +30,34 @@ func TestIsNtnSlice(t *testing.T) {
 		})
 	}
 }
+
+func TestNeedsNtnDefault5Qi(t *testing.T) {
+	ntnSlice := &models.Snssai{Sst: ntnSliceSst, Sd: ntnSliceSd}
+	otherSlice := &models.Snssai{Sst: 1}
+
+	testCases := []struct {
+		name     string
+		slice    *models.Snssai
+		dnn      string
+		backhaul models.SatelliteBackhaulCategory
+		want     bool
+	}{
+		{"geo backhaul on a regular slice", otherSlice, "internet", models.SatelliteBackhaulCategory_GEO, true},
+		{"geo backhaul without slice info", nil, "", models.SatelliteBackhaulCategory_GEO, true},
+		{"ntn slice without backhaul info", ntnSlice, ntnSliceDnn, "", true},
+		{"ntn slice on non-satellite backhaul", ntnSlice, ntnSliceDnn, models.SatelliteBackhaulCategory_NON_SATELLITE, true},
+		{"leo backhaul keeps the subscribed default", otherSlice, "internet", models.SatelliteBackhaulCategory_LEO, false},
+		{"meo backhaul keeps the subscribed default", otherSlice, "internet", models.SatelliteBackhaulCategory_MEO, false},
+		{"other satellite keeps the subscribed default", otherSlice, "internet", models.SatelliteBackhaulCategory_OTHER_SAT, false},
+		{"non-satellite backhaul on a regular slice", otherSlice, "internet", models.SatelliteBackhaulCategory_NON_SATELLITE, false},
+		{"nothing reported", otherSlice, "internet", "", false},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := needsNtnDefault5Qi(tc.slice, tc.dnn, tc.backhaul); got != tc.want {
+				t.Errorf("needsNtnDefault5Qi(%+v, %q, %q) = %v, want %v", tc.slice, tc.dnn, tc.backhaul, got, tc.want)
+			}
+		})
+	}
+}
