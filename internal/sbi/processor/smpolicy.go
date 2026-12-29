@@ -520,13 +520,9 @@ func (p *Processor) HandleCreateSmPolicyRequest(
 	smPolicyData.SubscriptionID = subscriptionID
 
 	// Register PCF binding in BSF using the new consumer service
-	if bindingId, err := p.Consumer().RegisterPCFBinding(smPolicyData); err != nil {
+	if err := p.Consumer().RegisterPCFBinding(smPolicyData); err != nil {
 		logger.SmPolicyLog.Warnf("Failed to register PCF binding in BSF: %v", err)
 		// Continue without failing the session - BSF registration is not critical for basic operation
-	} else if bindingId != "" {
-		// Store binding ID in policy data for future updates/deletion
-		smPolicyData.BsfBindingId = bindingId
-		logger.SmPolicyLog.Infof("Successfully registered PCF binding in BSF with ID: %s", bindingId)
 	}
 	locationHeader := util.GetResourceUri(models.Nrf_NFMgmt_ServiceName_NPCF_SMPOLICYCONTROL, smPolicyID)
 	c.Header("Location", locationHeader)
@@ -587,13 +583,11 @@ func (p *Processor) HandleDeleteSmPolicyContextRequest(
 		logger.SmPolicyLog.Errorf("Remove UDR Influence Data Subscription Error[%v]", err.Error())
 	}
 
-	// Delete PCF binding from BSF if binding ID exists
-	if smPolicy.BsfBindingId != "" {
-		if err := p.Consumer().DeletePCFBinding(smPolicy.BsfBindingId); err != nil {
+	// Delete PCF binding from BSF if it is enabled
+	if smPolicy.BsfBinding != nil {
+		if err := p.Consumer().DeletePCFBinding(smPolicy.BsfBinding); err != nil {
 			logger.SmPolicyLog.Warnf("Failed to delete PCF binding from BSF: %v", err)
-			// Continue with deletion even if BSF cleanup fails
-		} else {
-			logger.SmPolicyLog.Infof("Successfully deleted PCF binding from BSF: %s", smPolicy.BsfBindingId)
+			// Continue with deletion even if BSF cleanup fails: the consumer tries again
 		}
 	}
 
@@ -1065,13 +1059,11 @@ func (p *Processor) HandleUpdateSmPolicyContextRequest(
 	// as they go on modifying the SM policy.
 	defer resumeDeletions()
 
-	// Update PCF binding in BSF if binding ID exists and context has relevant changes
-	if smPolicy.BsfBindingId != "" {
-		if err := p.Consumer().UpdatePCFBinding(smPolicy.BsfBindingId, smPolicy); err != nil {
+	// Update PCF binding in BSF if it is enabled
+	if smPolicy.BsfBinding != nil {
+		if err := p.Consumer().UpdatePCFBinding(smPolicy); err != nil {
 			logger.SmPolicyLog.Warnf("Failed to update PCF binding in BSF: %v", err)
 			// Continue with policy update even if BSF update fails
-		} else {
-			logger.SmPolicyLog.Infof("Successfully updated PCF binding in BSF: %s", smPolicy.BsfBindingId)
 		}
 	}
 

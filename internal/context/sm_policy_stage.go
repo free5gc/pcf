@@ -25,7 +25,7 @@ func (policy *UeSmPolicyData) StageUpdate() *UeSmPolicyData {
 		SmPolicyData:        policy.SmPolicyData,
 		PcfUe:               policy.PcfUe,
 		SubscriptionID:      policy.SubscriptionID,
-		BsfBindingId:        policy.BsfBindingId,
+		BsfBinding:          policy.BsfBinding,
 	}
 	if policy.PackFiltMapToPccRuleId != nil {
 		staged.PackFiltMapToPccRuleId = deepcopy.Copy(policy.PackFiltMapToPccRuleId).(map[string]string)
