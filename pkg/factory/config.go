@@ -72,6 +72,7 @@ type Info struct {
 }
 
 type Configuration struct {
+	Db              *DbConfig      `yaml:"db,omitempty" valid:"-"`
 	ReadIdleTimeout *time.Duration `yaml:"readIdleTimeout,omitempty" valid:"optional"`
 	PingTimeout     *time.Duration `yaml:"pingTimeout,omitempty" valid:"optional"`
 	IdleTimeout     *time.Duration `yaml:"idleTimeout,omitempty" valid:"optional"`
@@ -85,7 +86,7 @@ type Configuration struct {
 	NrfCertPem      string         `yaml:"nrfCertPem,omitempty" valid:"optional"`
 	Bsf             *Bsf           `yaml:"bsf,omitempty" valid:"optional"`
 	ServiceList     []Service      `yaml:"serviceList,omitempty" valid:"required"`
-	Mongodb         *Mongodb       `yaml:"mongodb" valid:"required"`
+	Mongodb         *Mongodb       `yaml:"mongodb,omitempty" valid:"-"`
 	Locality        string         `yaml:"locality,omitempty" valid:"-"`
 	// DnnList advertises the DNNs served by this PCF. Omission keeps free5gc and internet.
 	DnnList []string `yaml:"dnnList,omitempty" valid:"optional"`
@@ -112,6 +113,9 @@ func (c *Configuration) validate() (bool, error) {
 		if dnn == "" || strings.ContainsAny(dnn, " \t\r\n") {
 			return false, fmt.Errorf("configuration.dnnList[%d] must be non-empty and contain no whitespace", i)
 		}
+	}
+	if _, err := c.DatabaseConfig(); err != nil {
+		return false, govalidator.Errors{err}
 	}
 	if c.NfInstanceId == "" {
 		c.NfInstanceId = uuid.New().String()
@@ -151,12 +155,6 @@ func (c *Configuration) validate() (bool, error) {
 		}
 		if len(errs) > 0 {
 			return false, error(errs)
-		}
-	}
-
-	if c.Mongodb != nil {
-		if _, err := c.Mongodb.validate(); err != nil {
-			return false, err
 		}
 	}
 
@@ -328,19 +326,6 @@ func (m *Metrics) validate() (bool, error) {
 type Mongodb struct {
 	Name string `yaml:"name" valid:"required, type(string)"`
 	Url  string `yaml:"url" valid:"required"`
-}
-
-func (m *Mongodb) validate() (bool, error) {
-	pattern := `[-a-zA-Z0-9@:%._\+~#=]{1,256}\b([-a-zA-Z0-9()@:%_\+.~#?&//=]*)`
-	if result := govalidator.StringMatches(m.Url, pattern); !result {
-		err := fmt.Errorf("invalid Url: %s", m.Url)
-		return false, err
-	}
-	if _, err := govalidator.ValidateStruct(m); err != nil {
-		return false, appendInvalid(err)
-	}
-
-	return true, nil
 }
 
 func appendInvalid(err error) error {
