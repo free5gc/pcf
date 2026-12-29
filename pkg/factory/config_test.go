@@ -69,3 +69,28 @@ func TestNfHeartBeatTimerRange(t *testing.T) {
 		})
 	}
 }
+
+func TestSmPolicySuppFeatValidation(t *testing.T) {
+	tests := []struct {
+		name     string
+		suppFeat string
+		wantErr  bool
+	}{
+		{name: "default features 1 to 14", suppFeat: "3fff"},
+		{name: "no feature", suppFeat: "0"},
+		{name: "SatBackhaulCategoryChg with the default features", suppFeat: "10000000003fff"},
+		{name: "SatBackhaulCategoryChg alone", suppFeat: "10000000000000"},
+		{name: "feature 15 is not supported", suppFeat: "4000", wantErr: true},
+		{name: "feature 54 is not supported", suppFeat: "20000000000000", wantErr: true},
+		{name: "not hexadecimal", suppFeat: "xyz", wantErr: true},
+		{name: "empty", suppFeat: "", wantErr: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			svc := &Service{ServiceName: "npcf-smpolicycontrol", SuppFeat: tt.suppFeat}
+			if _, err := svc.validate(); (err != nil) != tt.wantErr {
+				t.Errorf("validate() error = %v, wantErr %v", err, tt.wantErr)
+			}
+		})
+	}
+}
