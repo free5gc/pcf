@@ -234,3 +234,25 @@ func TestSMPolicyUpdateDefQosChgKeepsGeoDefault(t *testing.T) {
 	require.Equal(t, ntnDefault5Qi, smPolicy.PolicyDecision.SessRules[satTestSessRuleID].AuthDefQos.Var5qi)
 	require.Equal(t, int32(8), smPolicy.PolicyContext.SubsDefQos.Var5qi)
 }
+
+// The AMF reports NR(LEO), NR(MEO), NR(GEO) and NR(OTHERSAT) as the RAT type (TS 23.501 5.4.10); the PCF keeps it as
+// reported.
+func TestSMPolicyUpdateKeepsSatelliteRatType(t *testing.T) {
+	for _, rat := range []models.RatType{
+		models.RatType_NR_LEO, models.RatType_NR_MEO, models.RatType_NR_GEO, models.RatType_NR_OTHER_SAT,
+	} {
+		t.Run(string(rat), func(t *testing.T) {
+			p, smPolicy := newSatBackhaulTestPCF(t, satFeat)
+
+			w := updateSatSmPolicy(t, p, models.Pcf_SMPolCtrl_SmPolicyUpdateContextData{
+				RepPolicyCtrlReqTriggers: []models.Pcf_SMPolCtrl_PolicyControlRequestTrigger{
+					models.Pcf_SMPolCtrl_PolicyControlRequestTrigger_RAT_TY_CH,
+				},
+				RatType: rat,
+			})
+
+			require.Less(t, w.Code, http.StatusBadRequest, w.Body.String())
+			require.Equal(t, rat, smPolicy.PolicyContext.RatType)
+		})
+	}
+}
