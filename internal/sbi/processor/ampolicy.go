@@ -1,6 +1,7 @@
 package processor
 
 import (
+	"errors"
 	"fmt"
 	"net/http"
 	"reflect"
@@ -238,19 +239,19 @@ func (p *Processor) PostPoliciesProcedure(polAssoId string,
 	// before taking the lock that protects association creation.
 	lookup := &pcf_context.UeContext{Supi: ue.Supi, UdrUri: p.getUdrUri(ue)}
 	if lookup.UdrUri == "" {
-		problemDetail := util.GetProblemDetail("Ue is not supported in PCF", util.USER_UNKNOWN)
-		logger.AmPolicyLog.Errorf("Ue[%s] is not supported in PCF", ue.Supi)
+		problemDetail := util.GetProblemDetail("Can't find corresponding UDR with UE", util.SYSTEM_FAILURE)
+		logger.AmPolicyLog.Errorf("Can't find corresponding UDR with UE[%s]", ue.Supi)
 		return nil, "", &problemDetail
 	}
 
 	rsp, problemDetail, err := p.Consumer().GetAccessAndMobilityPolicyData(lookup)
 	if err != nil {
 		logger.AmPolicyLog.Errorf("Get Access And Mobility Policy Data Error Problem[%+v]", err)
-		problemDetail := util.GetProblemDetail("Get Access And Mobility Policy Data error[%+v]", err.Error())
+		problemDetail := udrReadProblem("Can't find UE AM Policy Data in UDR", err)
 		return nil, "", &problemDetail
 	} else if problemDetail != nil {
 		logger.AmPolicyLog.Errorf("Get Access And Mobility Policy Data Failed Problem[%+v]", problemDetail)
-		problemDetail := util.GetProblemDetail("Get Access And Mobility Policy Data Failed[%+v]", problemDetail.Cause)
+		problemDetail := udrReadProblem("Can't find UE AM Policy Data in UDR", nil)
 		return nil, "", &problemDetail
 	}
 
@@ -360,6 +361,16 @@ func (p *Processor) SendAMPolicyTerminationRequestNotification(ue *pcf_context.U
 		}
 		return
 	}
+}
+
+// udrReadProblem returns the problem for policy data that the PCF could not read from the UDR. Only after
+// a 404 the PCF knows that the UDR has no such data for the user.
+func udrReadProblem(detail string, err error) models.ProblemDetails {
+	var apiErr openapi.GenericOpenAPIError
+	if errors.As(err, &apiErr) && apiErr.ErrorStatus == http.StatusNotFound {
+		return util.GetProblemDetail(detail, util.USER_UNKNOWN)
+	}
+	return util.GetProblemDetail(detail, util.SYSTEM_FAILURE)
 }
 
 // returns UDR Uri of Ue, if ue.UdrUri dose not exist, query NRF to get supported Udr Uri

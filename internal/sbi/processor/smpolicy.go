@@ -97,7 +97,7 @@ func (p *Processor) HandleCreateSmPolicyRequest(
 	queryStrength := 2 // 2: case-insensitive, 3: case-sensitive
 	logger.SmPolicyLog.Tracef("Handle Create SM Policy Request")
 
-	if request.Supi == "" || request.SliceInfo == nil {
+	if request.Supi == "" || request.Dnn == "" || request.SliceInfo == nil {
 		problemDetail := util.GetProblemDetail("Errorneous/Missing Mandotory IE", util.ERROR_INITIAL_PARAMETERS)
 		logger.SmPolicyLog.Warnln("Errorneous/Missing Mandotory IE", util.ERROR_INITIAL_PARAMETERS)
 		c.Set(sbi.IN_PB_DETAILS_CTX_STR, problemDetail.Cause)
@@ -121,7 +121,7 @@ func (p *Processor) HandleCreateSmPolicyRequest(
 	}
 	udrUri := p.getUdrUri(ue)
 	if udrUri == "" {
-		problemDetail := util.GetProblemDetail("Can't find corresponding UDR with UE", util.USER_UNKNOWN)
+		problemDetail := util.GetProblemDetail("Can't find corresponding UDR with UE", util.SYSTEM_FAILURE)
 		logger.SmPolicyLog.Warnf("Can't find corresponding UDR with UE[%s]", ue.Supi)
 		c.Set(sbi.IN_PB_DETAILS_CTX_STR, problemDetail.Cause)
 		c.JSON(int(problemDetail.Status), problemDetail)
@@ -132,7 +132,7 @@ func (p *Processor) HandleCreateSmPolicyRequest(
 	smPolicyData := ue.LoadSmPolicy(smPolicyID)
 	if smPolicyData == nil || smPolicyData.SmPolicyData == nil {
 		var response *DR.ReadSessionManagementPolicyDataResponse
-		response, pd, sessionErr := p.Consumer().GetSessionManagementPolicyData(
+		response, _, sessionErr := p.Consumer().GetSessionManagementPolicyData(
 			udrUri,
 			ue.Supi,
 			request.SliceInfo,
@@ -140,14 +140,10 @@ func (p *Processor) HandleCreateSmPolicyRequest(
 		)
 
 		if sessionErr != nil || response == nil {
-			problemDetail := util.GetProblemDetail("Can't find UE SM Policy Data in UDR", util.USER_UNKNOWN)
-			logger.SmPolicyLog.Warnf("Can't find UE[%s] SM Policy Data in UDR", ue.Supi)
+			problemDetail := udrReadProblem("Can't find UE SM Policy Data in UDR", sessionErr)
+			logger.SmPolicyLog.Warnf("Can't find UE[%s] SM Policy Data in UDR: %v", ue.Supi, sessionErr)
 			c.Set(sbi.IN_PB_DETAILS_CTX_STR, problemDetail.Cause)
 			c.JSON(int(problemDetail.Status), problemDetail)
-			return
-		} else if pd != nil {
-			c.Set(sbi.IN_PB_DETAILS_CTX_STR, pd.Cause)
-			c.JSON(int(pd.Status), pd)
 			return
 		}
 		smData = *response.Udr_DR_SmPolicyData
@@ -427,10 +423,12 @@ func (p *Processor) HandleCreateSmPolicyRequest(
 		Supis:            []string{request.Supi},
 	}
 
-	ctx, pd, err := p.Context().GetTokenCtx(models.Nrf_NFMgmt_ServiceName_NUDR_DR, models.Nrf_NFMgmt_NFType_UDR)
+	ctx, _, err := p.Context().GetTokenCtx(models.Nrf_NFMgmt_ServiceName_NUDR_DR, models.Nrf_NFMgmt_NFType_UDR)
 	if err != nil {
-		c.Set(sbi.IN_PB_DETAILS_CTX_STR, pd.Cause)
-		c.JSON(int(pd.Status), pd)
+		problemDetail := util.GetProblemDetail("Can't get an access token for the UDR", util.SYSTEM_FAILURE)
+		logger.SmPolicyLog.Errorf("%s: %v", problemDetail.Detail, err)
+		c.Set(sbi.IN_PB_DETAILS_CTX_STR, problemDetail.Cause)
+		c.JSON(int(problemDetail.Status), problemDetail)
 		return
 	}
 
