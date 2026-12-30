@@ -293,10 +293,7 @@ func (p *Processor) HandleCreateSmPolicyRequest(
 			return
 		}
 		util.SetPccRuleRelatedData(&decision, pcc, nil, nil, chgData, nil)
-		if ue.RatingGroupData == nil {
-			ue.RatingGroupData = make(map[string][]int32)
-		}
-		ue.RatingGroupData[smPolicyID] = append(ue.RatingGroupData[smPolicyID], chgData.RatingGroup)
+		ue.AddRatingGroup(smPolicyID, chgData.RatingGroup)
 
 		smPolicyData.ChargingIdGenerator++
 	}
@@ -394,10 +391,7 @@ func (p *Processor) HandleCreateSmPolicyRequest(
 				}
 				util.SetPccRuleRelatedData(&decision, pccRule, nil, nil, chgData, nil)
 				smPolicyData.ChargingIdGenerator++
-				if ue.RatingGroupData == nil {
-					ue.RatingGroupData = make(map[string][]int32)
-				}
-				ue.RatingGroupData[smPolicyID] = append(ue.RatingGroupData[smPolicyID], chgData.RatingGroup)
+				ue.AddRatingGroup(smPolicyID, chgData.RatingGroup)
 			}
 			if qosRef, ok := flowRule["qosRef"].(float64); ok {
 				util.SetPccRuleRelatedByQosRef(&decision, pccRule, strconv.Itoa(int(qosRef)))
@@ -493,10 +487,7 @@ func (p *Processor) HandleCreateSmPolicyRequest(
 						return
 					}
 					smPolicyData.ChargingIdGenerator++
-					if ue.RatingGroupData == nil {
-						ue.RatingGroupData = make(map[string][]int32)
-					}
-					ue.RatingGroupData[smPolicyID] = append(ue.RatingGroupData[smPolicyID], chgData.RatingGroup)
+					ue.AddRatingGroup(smPolicyID, chgData.RatingGroup)
 				}
 			}
 
@@ -604,7 +595,7 @@ func (p *Processor) HandleDeleteSmPolicyContextRequest(
 	// Release related App Session (subclause 4.2.5.3 in TS29514)
 	p.terminateAppSessions(smPolicy, deleteData)
 
-	for _, ratingGroup := range ue.RatingGroupData[smPolicyId] {
+	for _, ratingGroup := range ue.LoadRatingGroups(smPolicyId) {
 		filterCharging := bson.M{
 			"ueId":        ue.Supi,
 			"ratingGroup": ratingGroup,
@@ -615,7 +606,7 @@ func (p *Processor) HandleDeleteSmPolicyContextRequest(
 		}
 		pcfSelf.RatingGroupIdGenerator.FreeID(int64(ratingGroup))
 	}
-	delete(ue.RatingGroupData, smPolicyId)
+	ue.StoreRatingGroups(smPolicyId, nil)
 	c.Status(http.StatusNoContent)
 }
 

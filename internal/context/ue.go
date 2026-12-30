@@ -43,7 +43,7 @@ type UeContext struct {
 	PolicyDataSubscriptionStore *models.Udr_DR_PolicyDataSubscription
 	PolicyDataChangeStore       *models.Udr_DR_PolicyDataChangeNotification
 
-	// ChargingRatingGroup
+	// ChargingRatingGroup, protected by SmPolicyMu
 	RatingGroupData map[string][]int32 // use smPolicyId(ue.Supi-pduSessionId) as key
 }
 
@@ -183,6 +183,38 @@ func (ue *UeContext) NewUeSmPolicyData(
 	data.PcfUe = ue
 	ue.StoreSmPolicy(key, &data)
 	return &data
+}
+
+// LoadRatingGroups returns the rating groups allocated for the SM policy smPolicyID.
+func (ue *UeContext) LoadRatingGroups(smPolicyID string) []int32 {
+	ue.SmPolicyMu.RLock()
+	defer ue.SmPolicyMu.RUnlock()
+	return append([]int32(nil), ue.RatingGroupData[smPolicyID]...)
+}
+
+// AddRatingGroup records a rating group allocated for the SM policy smPolicyID.
+func (ue *UeContext) AddRatingGroup(smPolicyID string, ratingGroup int32) {
+	ue.SmPolicyMu.Lock()
+	defer ue.SmPolicyMu.Unlock()
+	if ue.RatingGroupData == nil {
+		ue.RatingGroupData = make(map[string][]int32)
+	}
+	ue.RatingGroupData[smPolicyID] = append(ue.RatingGroupData[smPolicyID], ratingGroup)
+}
+
+// StoreRatingGroups replaces the rating groups of the SM policy smPolicyID, and deletes its entry if
+// there are none.
+func (ue *UeContext) StoreRatingGroups(smPolicyID string, ratingGroups []int32) {
+	ue.SmPolicyMu.Lock()
+	defer ue.SmPolicyMu.Unlock()
+	if len(ratingGroups) == 0 {
+		delete(ue.RatingGroupData, smPolicyID)
+		return
+	}
+	if ue.RatingGroupData == nil {
+		ue.RatingGroupData = make(map[string][]int32)
+	}
+	ue.RatingGroupData[smPolicyID] = ratingGroups
 }
 
 // LoadSmPolicy returns the SM policy stored under smPolicyID, or nil.

@@ -186,10 +186,7 @@ func (p *Processor) HandleInfluenceDataUpdateNotify(
 		}
 	}
 	for _, item := range reservations {
-		if ue.RatingGroupData == nil {
-			ue.RatingGroupData = make(map[string][]int32)
-		}
-		ue.RatingGroupData[smPolicyID] = append(ue.RatingGroupData[smPolicyID], int32(item.id))
+		ue.AddRatingGroup(smPolicyID, int32(item.id))
 		transferred++
 	}
 	*storedPolicy.PolicyDecision = *smPolicy.PolicyDecision

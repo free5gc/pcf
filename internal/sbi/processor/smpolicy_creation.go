@@ -19,7 +19,6 @@ type smPolicyCreation struct {
 	policyID            string
 	previousPolicy      *pcf_context.UeSmPolicyData
 	previousGroups      []int32
-	hadGroups           bool
 	generator           *idgenerator.IDGenerator
 	allocated           []int64
 	chargingCopies      []bson.M
@@ -30,10 +29,9 @@ type smPolicyCreation struct {
 func newSmPolicyCreation(ue *pcf_context.UeContext, policyID string,
 	generator *idgenerator.IDGenerator,
 ) *smPolicyCreation {
-	groups, exists := ue.RatingGroupData[policyID]
 	return &smPolicyCreation{
 		ue: ue, policyID: policyID, previousPolicy: ue.LoadSmPolicy(policyID),
-		previousGroups: append([]int32(nil), groups...), hadGroups: exists, generator: generator,
+		previousGroups: ue.LoadRatingGroups(policyID), generator: generator,
 	}
 }
 
@@ -142,11 +140,7 @@ func (creation *smPolicyCreation) rollback() {
 		}
 		creation.generator.FreeID(id)
 	}
-	if creation.hadGroups {
-		creation.ue.RatingGroupData[creation.policyID] = creation.previousGroups
-	} else {
-		delete(creation.ue.RatingGroupData, creation.policyID)
-	}
+	creation.ue.StoreRatingGroups(creation.policyID, creation.previousGroups)
 	if creation.previousPolicy != nil {
 		creation.ue.StoreSmPolicy(creation.policyID, creation.previousPolicy)
 	} else {
@@ -170,11 +164,7 @@ func (creation *smPolicyCreation) commit() {
 		newGroups = append(newGroups, int32(id))
 		newIDs[id] = struct{}{}
 	}
-	if len(newGroups) == 0 {
-		delete(creation.ue.RatingGroupData, creation.policyID)
-	} else {
-		creation.ue.RatingGroupData[creation.policyID] = newGroups
-	}
+	creation.ue.StoreRatingGroups(creation.policyID, newGroups)
 
 	for _, oldGroup := range creation.previousGroups {
 		if _, reused := newIDs[int64(oldGroup)]; reused {
