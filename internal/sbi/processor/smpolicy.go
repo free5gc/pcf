@@ -110,9 +110,7 @@ func (p *Processor) HandleCreateSmPolicyRequest(
 	var ue *pcf_context.UeContext
 	if val, exist := pcfSelf.UePool.Load(request.Supi); exist {
 		ue = val.(*pcf_context.UeContext)
-	}
-
-	if ue == nil {
+	} else if ue, err = pcf_context.NewUeContext(request.Supi); err != nil {
 		problemDetail := util.GetProblemDetail("Supi is not supported in PCF", util.USER_UNKNOWN)
 		logger.SmPolicyLog.Warnf("Supi[%s] is not supported in PCF", request.Supi)
 		c.Set(sbi.IN_PB_DETAILS_CTX_STR, problemDetail.Cause)
@@ -155,16 +153,15 @@ func (p *Processor) HandleCreateSmPolicyRequest(
 	} else {
 		smData = *smPolicyData.SmPolicyData
 	}
-	amPolicy := ue.FindAMPolicy(request.AccessType, request.ServingNetwork)
-	if amPolicy == nil {
-		problemDetail := util.GetProblemDetail("Can't find corresponding AM Policy", util.POLICY_CONTEXT_DENIED)
-		logger.SmPolicyLog.Warnf("Can't find corresponding AM Policy")
-		c.Set(sbi.IN_PB_DETAILS_CTX_STR, problemDetail.Cause)
-		c.JSON(int(problemDetail.Status), problemDetail)
-		return
-	}
+	// The UE may have no AM policy here: another PCF may serve the UE (TS 23.501 clause 6.3.7.1). Its
+	// context is published only now that the UDR has confirmed the subscription.
+	actual, _ := pcfSelf.UePool.LoadOrStore(ue.Supi, ue)
+	ue = actual.(*pcf_context.UeContext)
 	// TODO: check service restrict
 	ue.AMPolicyMu.Lock()
+	if ue.UdrUri == "" {
+		ue.UdrUri = udrUri
+	}
 	if ue.Gpsi == "" {
 		ue.Gpsi = request.Gpsi
 	}
