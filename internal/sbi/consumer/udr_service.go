@@ -1,6 +1,7 @@
 package consumer
 
 import (
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -307,10 +308,17 @@ func (s *nudrService) CreateInfluenceDataSubscription(
 func (
 	s *nudrService) buildTrafficInfluSub(request models.Pcf_SMPolCtrl_SmPolicyContextData,
 ) models.Udr_DR_TrafficInfluSub {
+	// TS 29.519 Table 6.4.2.4-1, Note 2: explicitly subscribe to traffic
+	// influence data for any UE on this DNN and S-NSSAI.
+	groupIDs := slices.Clone(request.InterGrpIds)
+	if !slices.Contains(groupIDs, "AnyUE") {
+		groupIDs = append(groupIDs, "AnyUE")
+	}
+
 	trafficInfluSub := models.Udr_DR_TrafficInfluSub{
 		Dnns:             []string{request.Dnn},
 		Snssais:          []models.Snssai{*request.SliceInfo},
-		InternalGroupIds: request.InterGrpIds,
+		InternalGroupIds: groupIDs,
 		Supis:            []string{request.Supi},
 		NotificationUri: s.consumer.Context().GetIPv4Uri() +
 			pcf_context.InfluenceDataUpdateNotifyUri + "/" +
