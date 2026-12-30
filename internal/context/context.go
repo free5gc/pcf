@@ -77,6 +77,21 @@ type AppSessionData struct {
 	SmPolicyData *UeSmPolicyData
 	// deletion in progress, see MarkDeleting
 	deletion appSessionDeletion
+
+	// mu guards sessions that have no SmPolicyData (BDT-only sessions).
+	mu sync.Mutex
+}
+
+// Lock takes the lock that serializes access to this app session and returns
+// the matching unlock: ReportsMu when the session is bound to an SM policy,
+// otherwise the session's own mutex.
+func (a *AppSessionData) Lock() func() {
+	if a.SmPolicyData != nil {
+		a.SmPolicyData.ReportsMu.Lock()
+		return a.SmPolicyData.ReportsMu.Unlock
+	}
+	a.mu.Lock()
+	return a.mu.Unlock
 }
 
 var pcfContext = PCFContext{}

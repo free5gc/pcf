@@ -696,9 +696,9 @@ func (p *Processor) HandleGetAppSessionContext(
 	if val, ok := pcfSelf.AppSessionPool.Load(appSessionId); ok {
 		appSession = val.(*pcf_context.AppSessionData)
 	}
-	if appSession != nil && appSession.SmPolicyData != nil {
-		appSession.SmPolicyData.ReportsMu.Lock()
-		defer appSession.SmPolicyData.ReportsMu.Unlock()
+	if appSession != nil {
+		unlock := appSession.Lock()
+		defer unlock()
 	}
 	if appSession == nil || appSession.Deleting() {
 		problemDetail := util.GetProblemDetail("can't find app session", util.APPLICATION_SESSION_CONTEXT_NOT_FOUND)
@@ -784,6 +784,45 @@ func commitMediaUpdate(session, staged *pcf_context.AppSessionData,
 	}
 }
 
+// modAppSessionBdtRefId applies a Modify that carries a bdtRefId. The UDR lookup
+// can block, so it runs on a private copy of the request data and the session lock
+// is held only to snapshot the request and to publish the result.
+func (p *Processor) modAppSessionBdtRefId(
+	c *gin.Context, appSessionId string, appSession *pcf_context.AppSessionData, bdtRefId string,
+) {
+	unlock := appSession.Lock()
+	if appSession.Deleting() {
+		unlock()
+		problemDetail := util.GetProblemDetail("can't find app session", util.APPLICATION_SESSION_CONTEXT_NOT_FOUND)
+		c.Set(sbi.IN_PB_DETAILS_CTX_STR, problemDetail.Cause)
+		c.JSON(int(problemDetail.Status), problemDetail)
+		return
+	}
+	reqCopy := *appSession.AppSessionContext.AscReqData
+	unlock()
+
+	reqCopy.BdtRefId = bdtRefId
+	probe := &models.Pcf_PolAuth_AppSessionContext{AscReqData: &reqCopy}
+	if pd := p.handleBDTPolicyInd(p.Context(), probe); pd != nil {
+		c.Set(sbi.IN_PB_DETAILS_CTX_STR, pd.Cause)
+		c.JSON(int(pd.Status), pd)
+		return
+	}
+
+	unlock = appSession.Lock()
+	defer unlock()
+	if appSession.Deleting() {
+		problemDetail := util.GetProblemDetail("can't find app session", util.APPLICATION_SESSION_CONTEXT_NOT_FOUND)
+		c.Set(sbi.IN_PB_DETAILS_CTX_STR, problemDetail.Cause)
+		c.JSON(int(problemDetail.Status), problemDetail)
+		return
+	}
+	appSession.AppSessionContext.AscReqData.BdtRefId = bdtRefId
+	appSession.AppSessionContext.AscRespData = probe.AscRespData
+	logger.PolicyAuthLog.Tracef("App Session Id[%s] Updated", appSessionId)
+	c.JSON(http.StatusOK, appSession.AppSessionContext)
+}
+
 // HandleModAppSession - Modifies an existing Individual Application Session Context
 func (p *Processor) HandleModAppSessionContext(
 	c *gin.Context,
@@ -797,9 +836,13 @@ func (p *Processor) HandleModAppSessionContext(
 	if val, ok := pcfSelf.AppSessionPool.Load(appSessionId); ok {
 		appSession = val.(*pcf_context.AppSessionData)
 	}
-	if appSession != nil && appSession.SmPolicyData != nil && appSessionContextUpdateData.BdtRefId == "" {
-		appSession.SmPolicyData.ReportsMu.Lock()
-		defer appSession.SmPolicyData.ReportsMu.Unlock()
+	if appSession != nil && appSessionContextUpdateData.BdtRefId != "" {
+		p.modAppSessionBdtRefId(c, appSessionId, appSession, appSessionContextUpdateData.BdtRefId)
+		return
+	}
+	if appSession != nil {
+		unlock := appSession.Lock()
+		defer unlock()
 	}
 	if appSession == nil || appSession.Deleting() {
 		problemDetail := util.GetProblemDetail("can't find app session", util.APPLICATION_SESSION_CONTEXT_NOT_FOUND)
@@ -808,17 +851,6 @@ func (p *Processor) HandleModAppSessionContext(
 		return
 	}
 	appSessCtx := appSession.AppSessionContext
-	if appSessionContextUpdateData.BdtRefId != "" {
-		appSessCtx.AscReqData.BdtRefId = appSessionContextUpdateData.BdtRefId
-		if pd := p.handleBDTPolicyInd(pcfSelf, appSessCtx); pd != nil {
-			c.Set(sbi.IN_PB_DETAILS_CTX_STR, pd.Cause)
-			c.JSON(int(pd.Status), pd)
-			return
-		}
-		logger.PolicyAuthLog.Tracef("App Session Id[%s] Updated", appSessionId)
-		c.JSON(http.StatusOK, appSessCtx)
-		return
-	}
 	smPolicy := appSession.SmPolicyData
 	if smPolicy == nil {
 		problemDetail := util.GetProblemDetail("Can't find related PDU Session", util.REQUESTED_SERVICE_NOT_AUTHORIZED)
