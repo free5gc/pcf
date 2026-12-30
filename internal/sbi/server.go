@@ -68,7 +68,7 @@ func NewServer(pcf pcf, tlsKeyLogPath string) (*Server, error) {
 		router: logger_util.NewGinWithLogrus(logger.GinLog),
 	}
 
-	s.router.Use(metrics.InboundMetrics())
+	s.router.Use(metrics.InboundMetrics(), problemJSON())
 
 	smPolicyRoutes := s.getSmPolicyRoutes()
 	smPolicyGroup := s.router.Group(factory.PcfSMpolicyCtlResUriPrefix)
