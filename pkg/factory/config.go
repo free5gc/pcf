@@ -167,6 +167,10 @@ func (c *Configuration) validate() (bool, error) {
 	return true, nil
 }
 
+// smPolicySuppFeatMask is the Npcf_SMPolicyControl features that can be configured (TS 29.512 clause 5.8):
+// features 1 to 14, and 53 (SatBackhaulCategoryChg).
+const smPolicySuppFeatMask uint64 = 0x3fff | 1<<52
+
 type Service struct {
 	ServiceName string `yaml:"serviceName" valid:"required, service"`
 	SuppFeat    string `yaml:"suppFeat,omitempty" valid:"-"`
@@ -190,16 +194,10 @@ func (s *Service) validate() (bool, error) {
 
 	switch s.ServiceName {
 	case "npcf-smpolicycontrol":
-		if sf, e := strconv.ParseUint(s.SuppFeat, 16, 40); e != nil {
-			err := fmt.Errorf("invalid SuppFeat: %s, range of the value should be 0~3fff", s.SuppFeat)
+		if sf, e := strconv.ParseUint(s.SuppFeat, 16, 64); e != nil || sf&^smPolicySuppFeatMask != 0 {
+			err := fmt.Errorf("invalid SuppFeat: %s, only features 1~14 and 53 (SatBackhaulCategoryChg) are supported",
+				s.SuppFeat)
 			return false, err
-		} else {
-			if sf2, e := strconv.ParseUint("3fff", 16, 20); e == nil {
-				if sf > sf2 {
-					err := fmt.Errorf("invalid SuppFeat: %s, range of the value should be 0~3fff", s.SuppFeat)
-					return false, err
-				}
-			}
 		}
 	case "npcf-policyauthorization":
 		if s.SuppFeat != "0" && s.SuppFeat != "1" && s.SuppFeat != "2" && s.SuppFeat != "3" {

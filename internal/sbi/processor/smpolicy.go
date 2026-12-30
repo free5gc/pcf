@@ -188,10 +188,16 @@ func (p *Processor) HandleCreateSmPolicyRequest(
 		// RefUmData
 		// RefCondData
 	}
+	requestSuppFeat, err := openapi.NewSupportedFeature(request.SuppFeat)
+	if err != nil {
+		logger.SmPolicyLog.Errorf("openapi NewSupportedFeature error: %+v", err)
+	}
+	decision.SuppFeat = pcfSelf.PcfSuppFeats[models.Nrf_NFMgmt_ServiceName_NPCF_SMPOLICYCONTROL].
+		NegotiateWith(requestSuppFeat).String()
 	defQos := request.SubsDefQos
 	if defQos != nil {
 		sessRule.AuthDefQos = &models.Pcf_SMPolCtrl_AuthorizedDefaultQos{
-			Var5qi:        defQos.Var5qi,
+			Var5qi:        default5Qi(&request, decision.SuppFeat),
 			Arp:           defQos.Arp,
 			PriorityLevel: defQos.PriorityLevel,
 			// AverWindow
@@ -406,15 +412,10 @@ func (p *Processor) HandleCreateSmPolicyRequest(
 		}
 	}
 
-	requestSuppFeat, err := openapi.NewSupportedFeature(request.SuppFeat)
-	if err != nil {
-		logger.SmPolicyLog.Errorf("openapi NewSupportedFeature error: %+v", err)
-	}
-	decision.SuppFeat = pcfSelf.PcfSuppFeats[models.Nrf_NFMgmt_ServiceName_NPCF_SMPOLICYCONTROL].
-		NegotiateWith(requestSuppFeat).String()
 	decision.QosFlowUsage = request.QosFlowUsage
 	// TODO: Trigger about UMC, ADC, NetLoc,...
 	decision.PolicyCtrlReqTriggers = util.PolicyControlReqTrigToArray(0x40780f)
+	armSatBackhaulCategoryChg(&decision)
 	smPolicyData.PolicyDecision = &decision
 	// TODO: PCC rule, PraInfo ...
 	// Get Application Data Influence Data from UDR
@@ -948,7 +949,7 @@ func (p *Processor) HandleUpdateSmPolicyContextRequest(
 				smPolicyDecision.SessRules[sessRuleId] = tmp
 			}
 			authQos := smPolicyDecision.SessRules[sessRuleId].AuthDefQos
-			authQos.Var5qi = request.SubsDefQos.Var5qi
+			authQos.Var5qi = default5Qi(smPolicyContext, smPolicyDecision.SuppFeat)
 			authQos.Arp = request.SubsDefQos.Arp
 			authQos.PriorityLevel = request.SubsDefQos.PriorityLevel
 			logger.SmPolicyLog.Tracef("SM Policy Update(%s) Successfully", trigger)
@@ -1030,6 +1031,19 @@ func (p *Processor) HandleUpdateSmPolicyContextRequest(
 		case models.Pcf_SMPolCtrl_PolicyControlRequestTrigger_NUM_OF_PACKET_FILTER: // Interworking Only (always)
 		case models.Pcf_SMPolCtrl_PolicyControlRequestTrigger_UE_STATUS_RESUME: // UE State Resume
 			// TODO
+		case models.Pcf_SMPolCtrl_PolicyControlRequestTrigger_SAT_CATEGORY_CHG: // Satellite backhaul category change
+			if !satBackhaulCategoryChgSupported(smPolicyDecision.SuppFeat) {
+				errCause = "SatBackhaulCategoryChg is not supported in Trigger SAT_CATEGORY_CHG"
+				break
+			}
+			// An absent category means non-satellite backhaul (subclause 5.6.2.3 in TS29512)
+			smPolicyContext.SatBackhaulCategory = request.SatBackhaulCategory
+			sessRuleId := fmt.Sprintf("SessRuleId-%d", smPolicyContext.PduSessionId)
+			if sessRule := smPolicyDecision.SessRules[sessRuleId]; sessRule != nil && sessRule.AuthDefQos != nil &&
+				smPolicyContext.SubsDefQos != nil {
+				sessRule.AuthDefQos.Var5qi = default5Qi(smPolicyContext, smPolicyDecision.SuppFeat)
+			}
+			logger.SmPolicyLog.Tracef("SM Policy Update(%s) Successfully", trigger)
 		case models.Pcf_SMPolCtrl_PolicyControlRequestTrigger_UE_TZ_CH: // UE TimeZome Change
 			if request.UeTimeZone == "" {
 				errCause = "Ue TimeZone is empty in Trigger UE_TZ_CH"
