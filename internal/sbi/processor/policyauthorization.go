@@ -2134,6 +2134,13 @@ func extractUmData(umID string, eventSubs map[models.Pcf_PolAuth_AfEvent]models.
 func modifyRemainBitRate(smPolicy *pcf_context.UeSmPolicyData, qosData *models.Pcf_SMPolCtrl_QosData,
 	ulExist, dlExist bool,
 ) *models.ProblemDetails {
+	// Capped GBR is rounded when formatted, so keep the exact balance for rollback.
+	var originalUL float64
+	trackUL := ulExist && dlExist && qosData.GbrDl != "" && smPolicy.RemainGbrUL != nil
+	if trackUL {
+		originalUL = *smPolicy.RemainGbrUL
+	}
+
 	// if request GBR == 0, qos GBR = MBR
 	// if request GBR > remain GBR, qos GBR = remain GBR
 	if ulExist {
@@ -2164,8 +2171,9 @@ func modifyRemainBitRate(smPolicy *pcf_context.UeSmPolicyData, qosData *models.P
 		} else {
 			// err = pcf_context.DecreaseRamainBitRate(smPolicy.RemainGbrDL, qosData.GbrDl)
 			if err := pcf_context.DecreaseRamainBitRate(smPolicy.RemainGbrDL, qosData.GbrDl); err != nil {
-				// if Policy failed, revert remain GBR to original GBR
-				pcf_context.IncreaseRamainBitRate(smPolicy.RemainGbrUL, qosData.GbrUl)
+				if trackUL {
+					*smPolicy.RemainGbrUL = originalUL
+				}
 				problemDetail := util.GetProblemDetail(err.Error(), util.REQUESTED_SERVICE_NOT_AUTHORIZED)
 				// sendProblemDetail(httpChannel, err.Error(), util.REQUESTED_SERVICE_NOT_AUTHORIZED)
 				return &problemDetail
