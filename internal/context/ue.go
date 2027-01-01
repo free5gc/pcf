@@ -462,7 +462,7 @@ func IncreaseRamainBitRate(remainBitRate *float64, reqBitRate string) (orig *flo
 	return
 }
 
-// Decrease remain GBR of this policy and returns UL DL GBR
+// DecreaseRemainGBR leaves both budgets unchanged if either direction fails.
 func (
 	policy *UeSmPolicyData) DecreaseRemainGBR(req *models.Pcf_SMPolCtrl_RequestedQos) (gbrDl, gbrUl string, err error,
 ) {
@@ -470,6 +470,7 @@ func (
 		return "", "", nil
 	}
 	if req.Var5qi <= 4 {
+		originalDL := copyBitRate(policy.RemainGbrDL)
 		err = DecreaseRamainBitRate(policy.RemainGbrDL, req.GbrDl)
 		if err != nil {
 			return
@@ -477,6 +478,9 @@ func (
 		gbrDl = req.GbrDl
 		err = DecreaseRamainBitRate(policy.RemainGbrUL, req.GbrUl)
 		if err != nil {
+			if originalDL != nil {
+				*policy.RemainGbrDL = *originalDL
+			}
 			return
 		}
 		gbrUl = req.GbrUl
