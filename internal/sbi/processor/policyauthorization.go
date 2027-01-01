@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"maps"
 	"net/http"
 	"strconv"
@@ -1434,6 +1435,53 @@ func (p *Processor) HandleUpdateEventsSubscContext(
 	}
 }
 
+// The generated N5 client only accepts the generated model, which omits medCompN
+// for component zero. Use the same OpenAPI transport with an explicit field in that case.
+func sendZeroComponentNotification(uri string, event models.Pcf_PolAuth_EventsNotification) error {
+	type flow struct {
+		models.Pcf_PolAuth_Flows
+		MedCompN int32 `json:"medCompN"`
+	}
+	type report struct {
+		models.Pcf_PolAuth_QosNotificationControlInfo
+		Flows []flow `json:"flows,omitempty"`
+	}
+	body := struct {
+		models.Pcf_PolAuth_EventsNotification
+		QncReports []report `json:"qncReports"`
+	}{Pcf_PolAuth_EventsNotification: event}
+	for _, qnc := range event.QncReports {
+		r := report{Pcf_PolAuth_QosNotificationControlInfo: qnc}
+		for _, f := range qnc.Flows {
+			r.Flows = append(r.Flows, flow{Pcf_PolAuth_Flows: f, MedCompN: f.MedCompN})
+		}
+		body.QncReports = append(body.QncReports, r)
+	}
+
+	cfg := PolAuth.NewConfiguration()
+	headers := map[string]string{
+		"Content-Type": "application/json",
+		"Accept":       "application/json, application/problem+json",
+	}
+	req, err := openapi.PrepareRequest(context.Background(), cfg, uri+"/notify", http.MethodPost,
+		body, headers, nil, nil, "", "", nil)
+	if err != nil {
+		return err
+	}
+	resp, err := openapi.CallAPI(cfg, req)
+	if err != nil {
+		return err
+	}
+	_, err = io.Copy(io.Discard, resp.Body)
+	if closeErr := resp.Body.Close(); closeErr != nil {
+		return closeErr
+	}
+	if resp.StatusCode != http.StatusNoContent {
+		return fmt.Errorf("AF notification returned %s", resp.Status)
+	}
+	return err
+}
+
 func (p *Processor) SendAppSessionEventNotification(appSession *pcf_context.AppSessionData,
 	request models.Pcf_PolAuth_EventsNotification,
 ) {
@@ -1447,6 +1495,16 @@ func (p *Processor) SendAppSessionEventNotification(appSession *pcf_context.AppS
 	if uri != "" {
 		request.EvSubsUri = fmt.Sprintf("%s/events-subscription",
 			util.GetResourceUri(models.Nrf_NFMgmt_ServiceName_NPCF_POLICYAUTHORIZATION, appSession.AppSessionId))
+		for _, report := range request.QncReports {
+			for _, f := range report.Flows {
+				if f.MedCompN == 0 {
+					if err := sendZeroComponentNotification(uri, request); err != nil {
+						logger.PolicyAuthLog.Warnf("Send App Session Event Notification Error[%v]", err)
+					}
+					return
+				}
+			}
+		}
 		client := util.GetNpcfPolicyAuthorizationCallbackClient()
 		req := PolAuth.UpdateEventsSubscEventNotificationRequest{
 			RequestBody: &request,

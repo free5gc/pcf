@@ -679,7 +679,7 @@ func (p *Processor) HandleUpdateSmPolicyContextRequest(
 		// handleRuleReports acquires ReportsMu itself and can notify AFs.
 		unlock()
 		if len(request.RuleReports) != 0 {
-			p.handleRuleReports(smPolicy, models.Pcf_PolAuth_EventsNotification{}, nil, request.RuleReports, false)()
+			p.handleRuleReports(smPolicy, models.Pcf_PolAuth_EventsNotification{}, nil, nil, request.RuleReports, false)()
 		}
 		c.Set(sbi.IN_PB_DETAILS_CTX_STR, problemDetail.Cause)
 		c.JSON(int(problemDetail.Status), problemDetail)
@@ -969,18 +969,11 @@ func (p *Processor) HandleUpdateSmPolicyContextRequest(
 			logger.SmPolicyLog.Tracef("SM Policy Update(%s) Successfully", trigger)
 		case models.Pcf_SMPolCtrl_PolicyControlRequestTrigger_QOS_NOTIF:
 			// SMF notify PCF when receiving from RAN that QoS can/can't be guaranteed (subsclause 4.2.4.20 in TS29512) (always)
-			// request.QncReports
+			// Resolve PCC rule references separately for each subscribed AF session.
 			afNotif := models.Pcf_PolAuth_AfEventNotification{
 				Event: models.Pcf_PolAuth_AfEvent_QOS_NOTIF,
 			}
 			afEventsNotification.EvNotifs = append(afEventsNotification.EvNotifs, afNotif)
-			for _, report := range request.QncReports {
-				afEventsNotification.QncReports = append(
-					afEventsNotification.QncReports,
-					models.Pcf_PolAuth_QosNotificationControlInfo{
-						NotifType: report.NotifType,
-					})
-			}
 		case models.Pcf_SMPolCtrl_PolicyControlRequestTrigger_NO_CREDIT: // Out of Credit
 		// Presence Reporting (subsclause 4.2.6.5.6, 4.2.4.16, 5.8 in TS29512)
 		case models.Pcf_SMPolCtrl_PolicyControlRequestTrigger_PRA_CH:
@@ -1058,7 +1051,7 @@ func (p *Processor) HandleUpdateSmPolicyContextRequest(
 
 	// PCC Rule Error Report (subclause 4.2.4.15 in TS29512), notified with the other AF events; an
 	// access network information report answers its request (subclause 4.2.4.9 in TS29512).
-	resumeDeletions := p.handleRuleReports(smPolicy, afEventsNotification, request.AccuUsageReports,
+	resumeDeletions := p.handleRuleReports(smPolicy, afEventsNotification, request.AccuUsageReports, request.QncReports,
 		request.RuleReports, slices.Contains(request.RepPolicyCtrlReqTriggers,
 			models.Pcf_SMPolCtrl_PolicyControlRequestTrigger_AN_INFO))
 	// Resume deletions waiting for access network information once this request is answered,
@@ -1122,10 +1115,73 @@ func (p *Processor) sendAppSessionNotifications(notifications []appSessionNotifi
 	}
 }
 
+// appSessionQncReports translates N7 PCC rule references (TS 29.512 4.2.4.20) to
+// N5 media components and flow numbers (TS 29.514 4.2.5.4) within each report.
+func appSessionQncReports(session *pcf_context.AppSessionData,
+	reports []models.Pcf_SMPolCtrl_QosNotificationControlInfo,
+) []models.Pcf_PolAuth_QosNotificationControlInfo {
+	// Multiple AF flows can reuse one PCC rule. The session's reverse map
+	// retains only one of those flows.
+	keysByRule := make(map[string][]string)
+	for key, id := range session.RelatedPccRuleIds {
+		keysByRule[id] = append(keysByRule[id], key)
+	}
+	if session.RelatedPccRuleIds == nil {
+		for id, key := range session.PccRuleIdMapToCompId {
+			keysByRule[id] = []string{key}
+		}
+	}
+	for _, keys := range keysByRule {
+		slices.Sort(keys)
+	}
+
+	var result []models.Pcf_PolAuth_QosNotificationControlInfo
+	for _, report := range reports {
+		var keys []string
+		for _, id := range report.RefPccRuleIds {
+			keys = append(keys, keysByRule[id]...)
+		}
+		var flows []models.Pcf_PolAuth_Flows
+		indices := make(map[int32]int)
+		for _, key := range keys {
+			component, sub, hasSub := strings.Cut(key, "-")
+			n, err := strconv.ParseUint(component, 10, 31)
+			if err != nil {
+				continue
+			} // Includes application-only keys (appID-...).
+			comp := int32(n)
+			var num uint64
+			if hasSub {
+				num, err = strconv.ParseUint(sub, 10, 31)
+				if err != nil {
+					continue
+				}
+			}
+			i, found := indices[comp]
+			if !found {
+				i = len(flows)
+				indices[comp] = i
+				flows = append(flows, models.Pcf_PolAuth_Flows{MedCompN: comp})
+			}
+			// A whole-component reference covers all its subcomponents.
+			if !hasSub {
+				flows[i].FNums = nil
+			} else if (!found || flows[i].FNums != nil) && !slices.Contains(flows[i].FNums, int32(num)) {
+				flows[i].FNums = append(flows[i].FNums, int32(num))
+			}
+		}
+		if len(flows) != 0 {
+			result = append(result, models.Pcf_PolAuth_QosNotificationControlInfo{NotifType: report.NotifType, Flows: flows})
+		}
+	}
+	return result
+}
+
 // smPolicyRelatedAppSessionNotifications returns the event notifications of the AF sessions of the
 // SM policy for the events they subscribed to. The caller holds smPolicy.ReportsMu.
 func (p *Processor) smPolicyRelatedAppSessionNotifications(smPolicy *pcf_context.UeSmPolicyData,
 	notification models.Pcf_PolAuth_EventsNotification, usageReports []models.Pcf_SMPolCtrl_AccuUsageReport,
+	qncReports []models.Pcf_SMPolCtrl_QosNotificationControlInfo,
 	successRules, failRules []models.Pcf_SMPolCtrl_RuleReport,
 ) []appSessionNotification {
 	var notifications []appSessionNotification
@@ -1165,21 +1221,10 @@ func (p *Processor) smPolicyRelatedAppSessionNotifications(smPolicy *pcf_context
 					case models.Pcf_PolAuth_AfEvent_PLMN_CHG:
 						sessionNotif.PlmnId = notification.PlmnId
 					case models.Pcf_PolAuth_AfEvent_QOS_NOTIF:
-						// TODO: Send Qos Notification to AF
-						// SMF notify PCF : 29.512 4.2.4.20 Notification about Service Data Flow QoS target enforcement
-						// PCF notify AF : 29.514  4.2.5.4 Notification about Service Data Flow QoS notification control
-
-						// for _, report := range sessionNotif.QncReports {
-						// 	for _, pccRuleId := range report.RefPccRuleIds {
-						// 		if _, exist := appSession.PccRuleIdMapToCompId[pccRuleId]; exist {
-						// 			sessionNotif.QncReports = append(sessionNotif.QncReports, report)
-						// 			break
-						// 		}
-						// 	}
-						// }
-						// if sessionNotif.QncReports == nil {
-						// 	continue
-						// }
+						sessionNotif.QncReports = appSessionQncReports(appSession, qncReports)
+						if len(sessionNotif.QncReports) == 0 {
+							continue
+						}
 					case models.Pcf_PolAuth_AfEvent_SUCCESSFUL_RESOURCES_ALLOCATION:
 						// Subscription to resources allocation outcome
 						if successRules == nil {

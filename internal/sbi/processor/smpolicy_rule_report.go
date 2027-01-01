@@ -199,7 +199,8 @@ func imsSbiSupported(appSession *pcf_context.AppSessionData) bool {
 // modified under smPolicy.ReportsMu, and the AFs are requested after it is released.
 func (p *Processor) handleRuleReports(smPolicy *pcf_context.UeSmPolicyData,
 	afEventsNotification models.Pcf_PolAuth_EventsNotification,
-	accuUsageReports []models.Pcf_SMPolCtrl_AccuUsageReport, ruleReports []models.Pcf_SMPolCtrl_RuleReport,
+	accuUsageReports []models.Pcf_SMPolCtrl_AccuUsageReport, qncReports []models.Pcf_SMPolCtrl_QosNotificationControlInfo,
+	ruleReports []models.Pcf_SMPolCtrl_RuleReport,
 	refreshAni bool,
 ) (resumeDeletions func()) {
 	successRules, failRules := splitRuleReports(ruleReports)
@@ -215,7 +216,7 @@ func (p *Processor) handleRuleReports(smPolicy *pcf_context.UeSmPolicyData,
 	var notifications []appSessionNotification
 	if afEventsNotification.EvNotifs != nil {
 		notifications = p.smPolicyRelatedAppSessionNotifications(
-			smPolicy, afEventsNotification, accuUsageReports, successRules, failRules)
+			smPolicy, afEventsNotification, accuUsageReports, qncReports, successRules, failRules)
 	}
 	removeFailedPccRules(smPolicy, failRules)
 	if refreshAni {
@@ -263,7 +264,7 @@ func (p *Processor) handleNotificationRuleReports(
 		return
 	}
 
-	p.handleRuleReports(smPolicy, models.Pcf_PolAuth_EventsNotification{}, nil, ruleReports, false)()
+	p.handleRuleReports(smPolicy, models.Pcf_PolAuth_EventsNotification{}, nil, nil, ruleReports, false)()
 }
 
 // handleNotificationPartialSuccess handles the "200 OK" answer of the SMF to an SM policy update
