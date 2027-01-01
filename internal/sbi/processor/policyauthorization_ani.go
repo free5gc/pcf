@@ -240,7 +240,7 @@ func (p *Processor) handleNotificationAccessNetworkInfo(notification *models.Pcf
 		logger.SmPolicyLog.Warnf("Access network information for unknown SM Policy[%s]", smPolicyID)
 		return
 	}
-	p.handleRuleReports(smPolicy, report, nil, nil, true)()
+	p.handleRuleReports(smPolicy, report, nil, nil, nil, true)()
 }
 
 // negotiatedSuppFeat returns the features negotiated with the NF service consumer of an AF session.
