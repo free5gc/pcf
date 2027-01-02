@@ -575,6 +575,36 @@ func (p *Processor) postAppSessCtxProcedure(appSessCtx *models.Pcf_PolAuth_AppSe
 	return appSessCtx, locationHeader, nil
 }
 
+// The caller holds ReportsMu. RemovePccRule also prunes references from peer sessions,
+// so only release rules that no other session on this SM policy still uses.
+func (p *Processor) releaseAppSessionRules(session *pcf_context.AppSessionData) models.Pcf_SMPolCtrl_SmPolicyDecision {
+	var deleted models.Pcf_SMPolCtrl_SmPolicyDecision
+	if len(session.RelatedPccRuleIds) == 0 {
+		return deleted
+	}
+	policy := session.SmPolicyData
+	retained := make(map[string]bool)
+	for id := range policy.AppSessions {
+		if id == session.AppSessionId {
+			continue
+		}
+		if peer, ok := p.Context().AppSessionPool.Load(id); ok {
+			for _, ruleID := range peer.(*pcf_context.AppSessionData).RelatedPccRuleIds {
+				retained[ruleID] = true
+			}
+		}
+	}
+	for _, ruleID := range session.RelatedPccRuleIds {
+		if retained[ruleID] {
+			continue
+		}
+		if err := policy.RemovePccRule(ruleID, &deleted); err != nil {
+			logger.PolicyAuthLog.Warn(err.Error())
+		}
+	}
+	return deleted
+}
+
 // HandleDeleteAppSession - Deletes an existing Individual Application Session Context
 func (p *Processor) HandleDeleteAppSessionContext(
 	c *gin.Context,
@@ -638,13 +668,7 @@ func (p *Processor) HandleDeleteAppSessionContext(
 
 	smPolicy.ReportsMu.Lock()
 	defer smPolicy.ReportsMu.Unlock()
-	// Remove related pcc rule resource
-	deletedSmPolicyDec := models.Pcf_SMPolCtrl_SmPolicyDecision{}
-	for _, pccRuleID := range appSession.RelatedPccRuleIds {
-		if err := smPolicy.RemovePccRule(pccRuleID, &deletedSmPolicyDec); err != nil {
-			logger.PolicyAuthLog.Warn(err.Error())
-		}
-	}
+	deletedSmPolicyDec := p.releaseAppSessionRules(appSession)
 
 	delete(smPolicy.AppSessions, appSessionId)
 
