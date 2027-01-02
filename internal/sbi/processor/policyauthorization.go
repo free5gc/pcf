@@ -94,7 +94,10 @@ func handleMediaSubComponent(smPolicy *pcf_context.UeSmPolicyData, medComp *mode
 	}
 	pccRule := util.GetPccRuleByFlowInfos(smPolicy.PolicyDecision.PccRules, flowInfos)
 	if pccRule == nil {
-		precedence := getAvailablePrecedence(smPolicy.PolicyDecision.PccRules)
+		precedence, pd := getAvailablePrecedence(smPolicy.PolicyDecision.PccRules)
+		if pd != nil {
+			return nil, pd
+		}
 		pccRule = util.CreatePccRule(smPolicy.PccRuleIdGenerator, precedence, nil, "")
 		// Set QoS Data
 		// TODO: use real arp
@@ -322,7 +325,14 @@ func (p *Processor) postAppSessCtxProcedure(appSessCtx *models.Pcf_PolAuth_AppSe
 
 	if ascReqData.MedComponents != nil {
 		// Handle Pcc rules
-		precedence := getAvailablePrecedence(smPolicy.PolicyDecision.PccRules)
+		// A later allocation can fail after an earlier component updated a reused rule.
+		live := &pcf_context.AppSessionData{SmPolicyData: smPolicy, AppSessionContext: appSessCtx}
+		smPolicy := live.SmPolicyData
+		var staged *pcf_context.AppSessionData
+		if mediaMayExhaustPrecedence(smPolicy, ascReqData.MedComponents) {
+			staged = stageMediaUpdate(live)
+			smPolicy = staged.SmPolicyData
+		}
 		for _, medComp := range ascReqData.MedComponents {
 			var pccRule *models.Pcf_SMPolCtrl_PccRule
 			var appID string
@@ -341,7 +351,12 @@ func (p *Processor) postAppSessCtxProcedure(appSessCtx *models.Pcf_PolAuth_AppSe
 					} else {
 						pccRule = tempPccRule
 					}
+					// Staged rules are published by ownership key. Never overwrite a different rule.
 					key := fmt.Sprintf("%d-%d", medComp.MedCompN, medSubComp.FNum)
+					if previous, exists := relatedPccRuleIds[key]; staged != nil && exists && previous != pccRule.PccRuleId {
+						pd := util.GetProblemDetail("Conflicting media component identifiers", util.ERROR_REQUEST_PARAMETERS)
+						return nil, "", &pd
+					}
 					relatedPccRuleIds[key] = pccRule.PccRuleId
 					updateSMpolicy = true
 				}
@@ -361,6 +376,10 @@ func (p *Processor) postAppSessCtxProcedure(appSessCtx *models.Pcf_PolAuth_AppSe
 			// Find pccRule by AfAppId, otherwise create a new pcc rule
 			pccRule = util.GetPccRuleByAfAppId(smPolicy.PolicyDecision.PccRules, appID)
 			if pccRule == nil {
+				precedence, pd := getAvailablePrecedence(smPolicy.PolicyDecision.PccRules)
+				if pd != nil {
+					return nil, "", pd
+				}
 				pccRule = util.CreatePccRule(smPolicy.PccRuleIdGenerator, precedence, nil, appID)
 				// Set QoS Data
 				// TODO: use real arp
@@ -376,9 +395,6 @@ func (p *Processor) postAppSessCtxProcedure(appSessCtx *models.Pcf_PolAuth_AppSe
 				util.SetPccRuleRelatedData(smPolicy.PolicyDecision, pccRule, nil, &qosData, nil, nil)
 				createdRuleIds = append(createdRuleIds, pccRule.PccRuleId)
 				smPolicy.PccRuleIdGenerator++
-				if precedence < Precedence_Maximum {
-					precedence++
-				}
 			} else {
 				// update pccRule's qos
 				var qosData models.Pcf_SMPolCtrl_QosData
@@ -396,19 +412,32 @@ func (p *Processor) postAppSessCtxProcedure(appSessCtx *models.Pcf_PolAuth_AppSe
 			}
 			// Initial provisioning of traffic routing information
 			if traffRoutSupp {
-				pccRule = provisioningOfTrafficRoutingInfo(smPolicy, appID, routeReq, medComp.FStatus,
-					&createdRuleIds)
+				var pd *models.ProblemDetails
+				pccRule, pd = provisioningOfTrafficRoutingInfo(smPolicy, appID, routeReq, medComp.FStatus, &createdRuleIds)
+				if pd != nil {
+					return nil, "", pd
+				}
 			}
 			key := fmt.Sprintf("%d", medComp.MedCompN)
+			if previous, exists := relatedPccRuleIds[key]; staged != nil && exists && previous != pccRule.PccRuleId {
+				pd := util.GetProblemDetail("Conflicting media component identifiers", util.ERROR_REQUEST_PARAMETERS)
+				return nil, "", &pd
+			}
 			relatedPccRuleIds[key] = pccRule.PccRuleId
 			updateSMpolicy = true
+		}
+		if staged != nil {
+			commitMediaUpdate(live, staged, nil, relatedPccRuleIds, nil)
 		}
 	} else if ascReqData.AfAppId != "" {
 		// Initial provisioning of traffic routing information
 		if ascReqData.AfRoutReq != nil && traffRoutSupp {
 			logger.PolicyAuthLog.Infof("AF influence on Traffic Routing - AppId[%s]", ascReqData.AfAppId)
-			pccRule := provisioningOfTrafficRoutingInfo(smPolicy, ascReqData.AfAppId, ascReqData.AfRoutReq,
+			pccRule, pd := provisioningOfTrafficRoutingInfo(smPolicy, ascReqData.AfAppId, ascReqData.AfRoutReq,
 				"", &createdRuleIds)
+			if pd != nil {
+				return nil, "", pd
+			}
 			key := fmt.Sprintf("appID-%s", ascReqData.AfAppId)
 			relatedPccRuleIds[key] = pccRule.PccRuleId
 			updateSMpolicy = true
@@ -757,16 +786,24 @@ func commitMediaUpdate(session, staged *pcf_context.AppSessionData,
 		rule := next.PolicyDecision.PccRules[id]
 		util.SetPccRuleRelatedData(policy.PolicyDecision, rule, nil, nil, nil, nil)
 		for _, qosID := range rule.RefQosData {
+			qos := next.PolicyDecision.QosDecs[qosID]
+			if qos == nil {
+				continue
+			}
 			if policy.PolicyDecision.QosDecs == nil {
 				policy.PolicyDecision.QosDecs = make(map[string]*models.Pcf_SMPolCtrl_QosData)
 			}
-			policy.PolicyDecision.QosDecs[qosID] = next.PolicyDecision.QosDecs[qosID]
+			policy.PolicyDecision.QosDecs[qosID] = qos
 		}
 		for _, tcID := range rule.RefTcData {
+			tc := next.PolicyDecision.TraffContDecs[tcID]
+			if tc == nil {
+				continue
+			}
 			if policy.PolicyDecision.TraffContDecs == nil {
 				policy.PolicyDecision.TraffContDecs = make(map[string]*models.Pcf_SMPolCtrl_TrafficControlData)
 			}
-			policy.PolicyDecision.TraffContDecs[tcID] = next.PolicyDecision.TraffContDecs[tcID]
+			policy.PolicyDecision.TraffContDecs[tcID] = tc
 		}
 		for _, flow := range rule.FlowInfos {
 			if next.PackFiltMapToPccRuleId[flow.PackFiltId] == id {
@@ -885,10 +922,10 @@ func (p *Processor) HandleModAppSessionContext(
 		}
 	}
 
+	var staged *pcf_context.AppSessionData
 	if len(appSessionContextUpdateData.MedComponents) > 0 {
-		staged := stageMediaUpdate(appSession)
+		staged = stageMediaUpdate(appSession)
 		smPolicy := staged.SmPolicyData
-		precedence := getAvailablePrecedence(smPolicy.PolicyDecision.PccRules)
 		// Remove all superseded flows first; a new flow must not bind to
 		// another component's old rule based on map iteration order.
 		for compN := range appSessionContextUpdateData.MedComponents {
@@ -948,6 +985,12 @@ func (p *Processor) HandleModAppSessionContext(
 
 			pccRule = util.GetPccRuleByAfAppId(smPolicy.PolicyDecision.PccRules, appID)
 			if pccRule == nil { // create new pcc rule
+				precedence, pd := getAvailablePrecedence(smPolicy.PolicyDecision.PccRules)
+				if pd != nil {
+					c.Set(sbi.IN_PB_DETAILS_CTX_STR, pd.Cause)
+					c.JSON(int(pd.Status), pd)
+					return
+				}
 				pccRule = util.CreatePccRule(smPolicy.PccRuleIdGenerator, precedence, nil, appID)
 				// Set QoS Data
 				// TODO: use real arp
@@ -964,9 +1007,6 @@ func (p *Processor) HandleModAppSessionContext(
 				}
 				util.SetPccRuleRelatedData(smPolicy.PolicyDecision, pccRule, nil, &qosData, nil, nil)
 				smPolicy.PccRuleIdGenerator++
-				if precedence < Precedence_Maximum {
-					precedence++
-				}
 			} else {
 				// update qos
 				var qosData models.Pcf_SMPolCtrl_QosData
@@ -986,27 +1026,42 @@ func (p *Processor) HandleModAppSessionContext(
 			}
 			// Modify provisioning of traffic routing information
 			if traffRoutSupp {
-				pccRule = provisioningOfTrafficRoutingInfo(smPolicy, appID, routeReq, medComp.FStatus,
-					nil)
+				var pd *models.ProblemDetails
+				pccRule, pd = provisioningOfTrafficRoutingInfo(smPolicy, appID, routeReq, medComp.FStatus, nil)
+				if pd != nil {
+					c.Set(sbi.IN_PB_DETAILS_CTX_STR, pd.Cause)
+					c.JSON(int(pd.Status), pd)
+					return
+				}
 			}
 			key := fmt.Sprintf("%d", medComp.MedCompN)
 			relatedPccRuleIds[key] = pccRule.PccRuleId
 			updateSMpolicy = true
 		}
-		commitMediaUpdate(appSession, staged, updatedMedia, relatedPccRuleIds, &deletedMediaRules)
 	}
 
 	// Update of traffic routing information
 	// TODO: check ascUpdateData.AfAppId with appSessCtx.AscReqData.AfAppId (now ascUpdateData.AfAppId is empty)
 	if appSessionContextUpdateData.AfRoutReq != nil && traffRoutSupp {
 		logger.PolicyAuthLog.Infof("Update Traffic Routing info - [%+v]", appSessionContextUpdateData.AfRoutReq)
-		appSessCtx.AscReqData.AfRoutReq = transferAfRoutReqRmToAfRoutReq(appSessionContextUpdateData.AfRoutReq)
-		// Update SmPolicyDecision
-		pccRule := provisioningOfTrafficRoutingInfo(smPolicy,
-			appSessCtx.AscReqData.AfAppId, appSessCtx.AscReqData.AfRoutReq, "", nil)
+		routeReq := transferAfRoutReqRmToAfRoutReq(appSessionContextUpdateData.AfRoutReq)
+		target := smPolicy
+		if staged != nil {
+			target = staged.SmPolicyData
+		}
+		pccRule, pd := provisioningOfTrafficRoutingInfo(target, appSessCtx.AscReqData.AfAppId, routeReq, "", nil)
+		if pd != nil {
+			c.Set(sbi.IN_PB_DETAILS_CTX_STR, pd.Cause)
+			c.JSON(int(pd.Status), pd)
+			return
+		}
+		appSessCtx.AscReqData.AfRoutReq = routeReq
 		key := fmt.Sprintf("appID-%s", appSessCtx.AscReqData.AfAppId)
 		relatedPccRuleIds[key] = pccRule.PccRuleId
 		updateSMpolicy = true
+	}
+	if staged != nil {
+		commitMediaUpdate(appSession, staged, updatedMedia, relatedPccRuleIds, &deletedMediaRules)
 	}
 
 	// Merge Original PccRuleId and new
@@ -1638,19 +1693,39 @@ func applySponsoredConnectivityInformation(smPolicy *pcf_context.UeSmPolicyData,
 	}
 }
 
-// The highest precedence for pcc rule is 23, the precedence lower than 254 is
-// all set to 254 and leave 255 for default path
-func getAvailablePrecedence(pccRules map[string]*models.Pcf_SMPolCtrl_PccRule) (maxVaule int32) {
-	maxVaule = Precedence_Initial
-	for _, rule := range pccRules {
-		if rule.Precedence != Precedence_Default_path && rule.Precedence > maxVaule {
-			maxVaule = rule.Precedence
+// Only stage POST batches large enough to risk exhausting the local AF range.
+func mediaMayExhaustPrecedence(policy *pcf_context.UeSmPolicyData,
+	components map[string]models.Pcf_PolAuth_MediaComponent,
+) bool {
+	count := 0
+	for _, component := range components {
+		count += max(1, len(component.MedSubComps))
+	}
+	return count > 1 && len(policy.PolicyDecision.PccRules)+count > int(Precedence_Maximum-Precedence_Initial)
+}
+
+// Append after the highest AF-range value when possible, then reuse gaps.
+// The default path (255) and values outside the local pool are never allocated.
+func getAvailablePrecedence(rules map[string]*models.Pcf_SMPolCtrl_PccRule) (int32, *models.ProblemDetails) {
+	var used [Precedence_Default_path]bool
+	highest := Precedence_Initial
+	for _, rule := range rules {
+		if rule == nil || rule.Precedence <= Precedence_Initial || rule.Precedence > Precedence_Maximum {
+			continue
+		}
+		used[rule.Precedence] = true
+		highest = max(highest, rule.Precedence)
+	}
+	if highest < Precedence_Maximum {
+		return highest + 1, nil
+	}
+	for value := Precedence_Initial + 1; value <= Precedence_Maximum; value++ {
+		if !used[value] {
+			return value, nil
 		}
 	}
-	if maxVaule < Precedence_Maximum {
-		maxVaule++
-	}
-	return
+	pd := util.GetProblemDetail("No available PCC rule precedence", util.REQUESTED_SERVICE_NOT_AUTHORIZED)
+	return 0, &pd
 }
 
 /*
@@ -2179,10 +2254,10 @@ func modifyRemainBitRate(smPolicy *pcf_context.UeSmPolicyData, qosData *models.P
 func provisioningOfTrafficRoutingInfo(smPolicy *pcf_context.UeSmPolicyData, appID string,
 	routeReq *models.Pcf_PolAuth_AfRoutingRequirement, fStatus models.Pcf_PolAuth_FlowStatus,
 	createdRuleIds *[]string,
-) *models.Pcf_SMPolCtrl_PccRule {
+) (*models.Pcf_SMPolCtrl_PccRule, *models.ProblemDetails) {
 	if routeReq == nil {
 		logger.PolicyAuthLog.Warnf("provisioningOfTrafficRoutingInfo: routeReq is nil for appID[%s], skipping", appID)
-		return util.GetPccRuleByAfAppId(smPolicy.PolicyDecision.PccRules, appID)
+		return util.GetPccRuleByAfAppId(smPolicy.PolicyDecision.PccRules, appID), nil
 	}
 
 	var tcData *models.Pcf_SMPolCtrl_TrafficControlData
@@ -2221,7 +2296,10 @@ func provisioningOfTrafficRoutingInfo(smPolicy *pcf_context.UeSmPolicyData, appI
 			tcID, pccRule.PccRuleId)
 	} else {
 		// Create a Pcc Rule if afappID dose not match any pcc rule
-		precedence := getAvailablePrecedence(smPolicy.PolicyDecision.PccRules)
+		precedence, pd := getAvailablePrecedence(smPolicy.PolicyDecision.PccRules)
+		if pd != nil {
+			return nil, pd
+		}
 		pccRule = util.CreatePccRule(smPolicy.PccRuleIdGenerator, precedence, nil, appID)
 		tcData = util.CreateTcData(smPolicy.PccRuleIdGenerator, "", fStatus)
 		tcData.RouteToLocs = routeReq.RouteToLocs
@@ -2235,7 +2313,7 @@ func provisioningOfTrafficRoutingInfo(smPolicy *pcf_context.UeSmPolicyData, appI
 		logger.PolicyAuthLog.Infof("Create PCC rule[%s] with new Traffic Control Data[%s]",
 			pccRule.PccRuleId, tcData.TcId)
 	}
-	return pccRule
+	return pccRule, nil
 }
 
 func reverseStringMap(srcMap map[string]string) map[string]string {

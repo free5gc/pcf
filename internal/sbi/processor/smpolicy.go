@@ -1273,7 +1273,10 @@ func (p *Processor) SendSMPolicyUpdateNotification(
 		return
 	}
 
-	client := util.GetNpcfSMPolicyCallbackClient()
+	client := p.smPolicyUpdateClient
+	if client == nil {
+		client = util.GetNpcfSMPolicyCallbackClient()
+	}
 	logger.SmPolicyLog.Infof("Send SM Policy Update Notification to SMF")
 	req := SMPolCtrl.CreateSMPolicySmPolicyUpdateNotificationRequest{
 		RequestBody: request,
