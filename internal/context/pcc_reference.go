@@ -5,6 +5,11 @@ func (policy *UeSmPolicyData) qosReferencedByOtherRule(ruleID, dataID string) bo
 	return policy.dataReferencedByOtherRule(ruleID, dataID, "Qos")
 }
 
+// TcDataReferencedByOtherRule reports whether a PCC rule other than ruleID refers to the traffic control data.
+func (policy *UeSmPolicyData) TcDataReferencedByOtherRule(ruleID, tcID string) bool {
+	return policy.dataReferencedByOtherRule(ruleID, tcID, "Tc")
+}
+
 func (policy *UeSmPolicyData) dataReferencedByOtherRule(ruleID, dataID, kind string) bool {
 	// Routing references saved for TI withdrawal still own their original data.
 	if kind == "Tc" && policy.TrafficInfluence != nil {
