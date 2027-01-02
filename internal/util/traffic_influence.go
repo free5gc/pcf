@@ -13,6 +13,10 @@ import (
 	pcf_context "github.com/free5gc/pcf/internal/context"
 )
 
+// DefaultChargingQosID identifies the slice charging rule's default-flow binding.
+// It does not authorize service QoS, even if the rule's precedence changes.
+const DefaultChargingQosID = "DefaultChargingQos"
+
 // SetTrafficInfluencePolicy updates fully covered service rules in place. Only
 // partial service matches and default traffic need additional PCC rules.
 func SetTrafficInfluencePolicy(policy *pcf_context.UeSmPolicyData, influenceID string,
@@ -148,7 +152,8 @@ func rebuildTrafficInfluence(policy *pcf_context.UeSmPolicyData, state *pcf_cont
 					continue
 				}
 			} else {
-				if len(base.RefQosData) != 1 || stage.QosDecs[base.RefQosData[0]] == nil {
+				if len(base.RefQosData) != 1 || base.RefQosData[0] == DefaultChargingQosID ||
+					stage.QosDecs[base.RefQosData[0]] == nil {
 					return nil, fmt.Errorf("PCC rule %s has no authorized QoS reference", base.PccRuleId)
 				}
 				covered, err := trafficInfluenceCovered(base.FlowInfos, filters[i], assigned)
