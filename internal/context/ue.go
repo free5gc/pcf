@@ -1,8 +1,10 @@
 package context
 
 import (
+	"errors"
 	"fmt"
 	"math"
+	"math/big"
 	"reflect"
 	"strconv"
 	"strings"
@@ -630,31 +632,110 @@ func ConvertBitRateToKbps(bitRate string) (kBitRate float64, err error) {
 		err = fmt.Errorf("bitRate format error")
 		return 0, err
 	}
-	// parse exponential value with 2 as base
-	exp := 0.0
+	// TS 29.571 BitRate uses decimal SI prefixes.
+	var exp int
 	switch list[1] {
 	case "Tbps":
-		exp = 30.0
+		exp = 9
 	case "Gbps":
-		exp = 20.0
+		exp = 6
 	case "Mbps":
-		exp = 10.0
+		exp = 3
 	case "Kbps":
-		exp = 0.0
+		exp = 0
 	case "bps":
-		exp = -10.0
+		exp = -3
 	default:
 		err = fmt.Errorf("bitRate format error")
 		return 0, err
 	}
-	// parse value from string to float64
+	// Check syntax first. A long number can exceed ParseFloat's exponent
+	// limit, so determine its range only after normalization.
 	kBitRate, err = strconv.ParseFloat(list[0], 64)
-	if err == nil {
-		kBitRate = kBitRate * math.Pow(2, exp)
-	} else {
-		kBitRate = 0.0
+	if err != nil && !errors.Is(err, strconv.ErrRange) {
+		return 0, err
 	}
-	return kBitRate, err
+	if err == nil && (math.IsInf(kBitRate, 0) || math.IsNaN(kBitRate)) {
+		return kBitRate, nil
+	}
+
+	number := strings.ReplaceAll(strings.TrimLeft(list[0], "+-"), "_", "")
+	markers, step := "eE", int64(1)
+	if strings.HasPrefix(number, "0x") || strings.HasPrefix(number, "0X") {
+		// Each hexadecimal digit shifts the binary exponent by four.
+		number, markers, step = number[2:], "pP", 4
+	}
+	exponent := "0"
+	if i := strings.IndexAny(number, markers); i >= 0 {
+		number, exponent = number[:i], number[i+1:]
+	}
+	whole, fraction, _ := strings.Cut(number, ".")
+	digits := whole + fraction
+	significant := strings.TrimLeft(digits, "0")
+	if significant == "" {
+		return kBitRate, nil
+	}
+
+	// Beyond this bound no point position or unit can offset the exponent.
+	inputExp, err := strconv.ParseInt(exponent, 10, 64)
+	bound := int64(len(digits))*step + 1200
+	if err != nil || inputExp > bound || inputExp < -bound {
+		if inputExp < 0 {
+			return math.Copysign(0, kBitRate), nil
+		}
+		return 0, &strconv.NumError{Func: "ParseFloat", Num: list[0], Err: strconv.ErrRange}
+	}
+	leadingZeros := len(digits) - len(significant)
+	scale := int64(len(whole)-leadingZeros-1)*step + inputExp
+	if step == 4 {
+		return scaleHexBitRate(list[0], significant, scale, exp, kBitRate)
+	}
+	mantissa := significant[:1] + "." + significant[1:] + "e"
+	unscaled, err := strconv.ParseFloat(mantissa+strconv.FormatInt(scale, 10), 64)
+	if err != nil {
+		return 0, &strconv.NumError{Func: "ParseFloat", Num: list[0], Err: strconv.ErrRange}
+	}
+	if exp == 0 {
+		return math.Copysign(unscaled, kBitRate), nil
+	}
+
+	// Scale before rounding. Only overflow caused by scaling yields infinity.
+	scaled, scaleErr := strconv.ParseFloat(mantissa+strconv.FormatInt(scale+int64(exp), 10), 64)
+	if scaleErr != nil && !math.IsInf(scaled, 0) {
+		return 0, scaleErr
+	}
+	return math.Copysign(scaled, kBitRate), nil
+}
+
+// scaleHexBitRate keeps the hexadecimal value exact until after SI scaling.
+func scaleHexBitRate(input, significant string, scale int64, exp int, sign float64) (float64, error) {
+	// The leading hex digit is in [1, 15]. Outside these bounds even
+	// the largest unit cannot rescue underflow, or the input overflows.
+	if scale < -1108 {
+		return math.Copysign(0, sign), nil
+	}
+	if scale > 1023 {
+		return 0, &strconv.NumError{Func: "ParseFloat", Num: input, Err: strconv.ErrRange}
+	}
+	significant = strings.TrimRight(significant, "0")
+	n, ok := new(big.Int).SetString(significant, 16)
+	if !ok {
+		return 0, &strconv.NumError{Func: "ParseFloat", Num: input, Err: strconv.ErrSyntax}
+	}
+	shift := scale - 4*int64(len(significant)-1)
+	d := big.NewInt(1)
+	if shift < 0 {
+		d.Lsh(d, uint(-shift))
+	} else {
+		n.Lsh(n, uint(shift))
+	}
+	rate := new(big.Rat).SetFrac(n, d)
+	if original, _ := rate.Float64(); math.IsInf(original, 0) {
+		return 0, &strconv.NumError{Func: "ParseFloat", Num: input, Err: strconv.ErrRange}
+	}
+	factor := big.NewRat(int64(math.Pow10(max(exp, 0))), int64(math.Pow10(max(-exp, 0))))
+	scaled, _ := rate.Mul(rate, factor).Float64()
+	return math.Copysign(scaled, sign), nil
 }
 
 // Convert bitRate from float64 to String

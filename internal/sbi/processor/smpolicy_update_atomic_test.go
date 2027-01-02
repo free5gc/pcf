@@ -261,7 +261,7 @@ func TestUpdateSmPolicyDeletedPccRuleUnlinkedFromAppSession(t *testing.T) {
 	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
 	require.NotContains(t, smPolicy.PolicyDecision.PccRules, "PccRuleId-1")
 	require.Empty(t, smPolicy.PackFiltMapToPccRuleId)
-	require.Equal(t, remainDL+1024, *smPolicy.RemainGbrDL, "the GBR of the removed rule is released")
+	require.Equal(t, remainDL+1000, *smPolicy.RemainGbrDL, "the GBR of the removed rule is released")
 	require.Nil(t, appSession.RelatedPccRuleIds)
 }
 
