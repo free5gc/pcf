@@ -114,7 +114,30 @@ type UeSmPolicyData struct {
 	TrafficInfluence *TrafficInfluenceState
 	SubscriptionID   string
 	// BSF Integration
-	BsfBindingId string
+	bindingMu  sync.Mutex
+	bsfBinding BsfBinding
+}
+
+// BsfBinding identifies an individual PDU session binding at its owning BSF.
+type BsfBinding struct {
+	ID  string
+	URI string
+}
+
+// Registration finishes after the policy is visible to update and delete handlers.
+func (policy *UeSmPolicyData) StoreBsfBinding(binding BsfBinding) {
+	policy.bindingMu.Lock()
+	defer policy.bindingMu.Unlock()
+	policy.bsfBinding = binding
+}
+
+func (policy *UeSmPolicyData) LoadBsfBinding() BsfBinding {
+	if policy == nil {
+		return BsfBinding{}
+	}
+	policy.bindingMu.Lock()
+	defer policy.bindingMu.Unlock()
+	return policy.bsfBinding
 }
 
 // Caller must hold AMPolicyMu while creating and initializing the policy.
