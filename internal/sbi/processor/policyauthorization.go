@@ -127,6 +127,10 @@ func handleMediaSubComponent(smPolicy *pcf_context.UeSmPolicyData, medComp *mode
 		// update qos
 		var qosData models.Pcf_SMPolCtrl_QosData
 		for _, qosID := range pccRule.RefQosData {
+			// An unmapped media type can match the default binding's unset 5QI.
+			if qosID == util.DefaultChargingQosID {
+				continue
+			}
 			qosData = *smPolicy.PolicyDecision.QosDecs[qosID]
 			if qosData.Var5qi == var5qi && qosData.Var5qi <= 4 {
 				var ul, dl bool
@@ -451,6 +455,9 @@ func (p *Processor) postAppSessCtxProcedure(appSessCtx *models.Pcf_PolAuth_AppSe
 				for _, pccRuleID := range relatedPccRuleIds {
 					pccRule := smPolicy.PolicyDecision.PccRules[pccRuleID]
 					for _, qosID := range pccRule.RefQosData {
+						if qosID == util.DefaultChargingQosID {
+							continue
+						}
 						qosData := smPolicy.PolicyDecision.QosDecs[qosID]
 						qosData.Qnc = true
 						smPolicy.PolicyDecision.QosDecs[qosID] = qosData
@@ -1038,6 +1045,9 @@ func (p *Processor) HandleModAppSessionContext(
 				for _, pccRuleID := range relatedPccRuleIds {
 					pccRule := smPolicy.PolicyDecision.PccRules[pccRuleID]
 					for _, qosID := range pccRule.RefQosData {
+						if qosID == util.DefaultChargingQosID {
+							continue
+						}
 						qosData := smPolicy.PolicyDecision.QosDecs[qosID]
 						qosData.Qnc = true
 						smPolicy.PolicyDecision.QosDecs[qosID] = qosData
@@ -1313,6 +1323,9 @@ func (p *Processor) HandleUpdateEventsSubscContext(
 			for _, pccRuleID := range appSession.RelatedPccRuleIds {
 				pccRule := smPolicy.PolicyDecision.PccRules[pccRuleID]
 				for _, qosID := range pccRule.RefQosData {
+					if qosID == util.DefaultChargingQosID {
+						continue
+					}
 					qosData := smPolicy.PolicyDecision.QosDecs[qosID]
 					qosData.Qnc = true
 					smPolicy.PolicyDecision.QosDecs[qosID] = qosData

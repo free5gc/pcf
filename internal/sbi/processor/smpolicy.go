@@ -292,7 +292,11 @@ func (p *Processor) HandleCreateSmPolicyRequest(
 			sendChargingDataError(c, err)
 			return
 		}
-		util.SetPccRuleRelatedData(&decision, pcc, nil, nil, chgData, nil)
+		qosData := &models.Pcf_SMPolCtrl_QosData{
+			QosId:                util.DefaultChargingQosID,
+			DefQosFlowIndication: true,
+		}
+		util.SetPccRuleRelatedData(&decision, pcc, nil, qosData, chgData, nil)
 		if ue.RatingGroupData == nil {
 			ue.RatingGroupData = make(map[string][]int32)
 		}
@@ -783,7 +787,8 @@ func (p *Processor) HandleUpdateSmPolicyContextRequest(
 				if rule, exist := smPolicyDecision.PccRules[req.PccRuleId]; exist {
 					// Modify Qos if included
 					rule.Precedence = req.Precedence
-					if req.ReqQos != nil && len(rule.RefQosData) != 0 {
+					// The default charging binding has no service QoS or GBR to modify.
+					if req.ReqQos != nil && len(rule.RefQosData) != 0 && rule.RefQosData[0] != util.DefaultChargingQosID {
 						qosId := rule.RefQosData[0]
 						if qosData, exist := smPolicyDecision.QosDecs[qosId]; exist {
 							staged.IncreaseRemainGBR(qosId)
