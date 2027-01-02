@@ -2200,12 +2200,18 @@ func provisioningOfTrafficRoutingInfo(smPolicy *pcf_context.UeSmPolicyData, appI
 			if smPolicy.PolicyDecision.TraffContDecs == nil {
 				logger.PolicyAuthLog.Errorf("TraffContDecs is nil, tcID[%s]", tcID)
 				tcData = util.CreateTcData(0, tcID, fStatus)
-			} else {
-				tcData = smPolicy.PolicyDecision.TraffContDecs[tcID]
-				if tcData == nil {
-					logger.PolicyAuthLog.Errorf("TraffContDecs[%s] not found", tcID)
-					tcData = util.CreateTcData(0, tcID, fStatus)
+			} else if current := smPolicy.PolicyDecision.TraffContDecs[tcID]; current != nil {
+				// Update a copy: the stored data may also be referenced by other PCC rules
+				updated := *current
+				if smPolicy.TcDataReferencedByOtherRule(pccRule.PccRuleId, tcID) {
+					// Provide the new data under a new reference (subclause 4.2.6.2.1 in TS29512)
+					tcID = unusedTcID(smPolicy.PolicyDecision, pccRule.PccRuleId)
+					updated.TcId = tcID
 				}
+				tcData = &updated
+			} else {
+				logger.PolicyAuthLog.Errorf("TraffContDecs[%s] not found", tcID)
+				tcData = util.CreateTcData(0, tcID, fStatus)
 			}
 		} else {
 			// tcID's number equals to pccRuleID's number
@@ -2236,6 +2242,19 @@ func provisioningOfTrafficRoutingInfo(smPolicy *pcf_context.UeSmPolicyData, appI
 			pccRule.PccRuleId, tcData.TcId)
 	}
 	return pccRule
+}
+
+// unusedTcID returns a traffic control data id for the PCC rule that the decision does not use yet.
+// It is not taken from PccRuleIdGenerator, which a rejected request rewinds.
+func unusedTcID(decision *models.Pcf_SMPolCtrl_SmPolicyDecision, pccRuleID string) string {
+	base := strings.ReplaceAll(pccRuleID, "PccRule", "Tc")
+	tcID := base
+	for i := 1; ; i++ {
+		if _, used := decision.TraffContDecs[tcID]; !used {
+			return tcID
+		}
+		tcID = fmt.Sprintf("%s-%d", base, i)
+	}
 }
 
 func reverseStringMap(srcMap map[string]string) map[string]string {
