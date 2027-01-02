@@ -520,13 +520,12 @@ func (p *Processor) HandleCreateSmPolicyRequest(
 	smPolicyData.SubscriptionID = subscriptionID
 
 	// Register PCF binding in BSF using the new consumer service
-	if bindingId, err := p.Consumer().RegisterPCFBinding(smPolicyData); err != nil {
+	if binding, err := p.Consumer().RegisterPCFBinding(smPolicyData, creation.previousPolicy); err != nil {
 		logger.SmPolicyLog.Warnf("Failed to register PCF binding in BSF: %v", err)
 		// Continue without failing the session - BSF registration is not critical for basic operation
-	} else if bindingId != "" {
-		// Store binding ID in policy data for future updates/deletion
-		smPolicyData.BsfBindingId = bindingId
-		logger.SmPolicyLog.Infof("Successfully registered PCF binding in BSF with ID: %s", bindingId)
+	} else if binding.ID != "" {
+		smPolicyData.StoreBsfBinding(binding)
+		logger.SmPolicyLog.Infof("Stored PCF binding in BSF with ID: %s", binding.ID)
 	}
 	locationHeader := util.GetResourceUri(models.Nrf_NFMgmt_ServiceName_NPCF_SMPOLICYCONTROL, smPolicyID)
 	c.Header("Location", locationHeader)
@@ -588,12 +587,12 @@ func (p *Processor) HandleDeleteSmPolicyContextRequest(
 	}
 
 	// Delete PCF binding from BSF if binding ID exists
-	if smPolicy.BsfBindingId != "" {
-		if err := p.Consumer().DeletePCFBinding(smPolicy.BsfBindingId); err != nil {
+	if binding := smPolicy.LoadBsfBinding(); binding != (pcf_context.BsfBinding{}) {
+		if err := p.Consumer().DeletePCFBinding(binding); err != nil {
 			logger.SmPolicyLog.Warnf("Failed to delete PCF binding from BSF: %v", err)
 			// Continue with deletion even if BSF cleanup fails
 		} else {
-			logger.SmPolicyLog.Infof("Successfully deleted PCF binding from BSF: %s", smPolicy.BsfBindingId)
+			logger.SmPolicyLog.Infof("Successfully deleted PCF binding from BSF: %s", binding.ID)
 		}
 	}
 
@@ -1065,15 +1064,7 @@ func (p *Processor) HandleUpdateSmPolicyContextRequest(
 	// as they go on modifying the SM policy.
 	defer resumeDeletions()
 
-	// Update PCF binding in BSF if binding ID exists and context has relevant changes
-	if smPolicy.BsfBindingId != "" {
-		if err := p.Consumer().UpdatePCFBinding(smPolicy.BsfBindingId, smPolicy); err != nil {
-			logger.SmPolicyLog.Warnf("Failed to update PCF binding in BSF: %v", err)
-			// Continue with policy update even if BSF update fails
-		} else {
-			logger.SmPolicyLog.Infof("Successfully updated PCF binding in BSF: %s", smPolicy.BsfBindingId)
-		}
-	}
+	p.updateBsfBinding(smPolicy)
 
 	logger.SmPolicyLog.Tracef("SMPolicy smPolicyID[%s] Update", smPolicyId)
 	// Encoded under ReportsMu, as N5 or influence data notifications may be changing the policy
@@ -1090,6 +1081,27 @@ func (p *Processor) HandleUpdateSmPolicyContextRequest(
 		return
 	}
 	c.Data(http.StatusOK, "application/json", body)
+}
+
+// Rule reporting may have allowed another update to commit or registration to finish.
+// Snapshot only the fields used by PATCH and release ReportsMu before doing I/O.
+func (p *Processor) updateBsfBinding(policy *pcf_context.UeSmPolicyData) {
+	policy.ReportsMu.Lock()
+	binding := policy.LoadBsfBinding()
+	snapshot := new(pcf_context.UeSmPolicyData)
+	if ctx := policy.PolicyContext; ctx != nil {
+		snapshot.PolicyContext = &models.Pcf_SMPolCtrl_SmPolicyContextData{
+			Ipv4Address: ctx.Ipv4Address, Ipv6AddressPrefix: ctx.Ipv6AddressPrefix, IpDomain: ctx.IpDomain,
+		}
+	}
+	policy.ReportsMu.Unlock()
+	if binding == (pcf_context.BsfBinding{}) {
+		return
+	}
+	snapshot.StoreBsfBinding(binding)
+	if err := p.Consumer().UpdatePCFBinding(snapshot); err != nil {
+		logger.SmPolicyLog.Warnf("Failed to update PCF binding in BSF: %v", err)
+	}
 }
 
 // encodeUpdatedSmPolicyDecision returns the policies of decision updated since before was taken

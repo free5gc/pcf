@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -27,13 +28,13 @@ import (
 type nbsfService struct {
 	consumer *Consumer
 
-	httpClientMu sync.RWMutex
+	httpClientMu sync.Mutex
 	httpClient   *http.Client
 }
 
 func (s *nbsfService) getHTTPClient() *http.Client {
-	s.httpClientMu.RLock()
-	defer s.httpClientMu.RUnlock()
+	s.httpClientMu.Lock()
+	defer s.httpClientMu.Unlock()
 	if s.httpClient == nil {
 		s.httpClient = &http.Client{Transport: &http.Transport{
 			Proxy:                 http.ProxyFromEnvironment,
@@ -104,25 +105,30 @@ func pcfBindingIdentity(ctx *pcf_context.PCFContext) (string, []models.Nrf_NFMgm
 }
 
 // RegisterPCFBinding registers PCF binding for a PDU session context
-// Returns empty string and no error if BSF is not available (fallback mode)
-func (s *nbsfService) RegisterPCFBinding(smPolicyData *pcf_context.UeSmPolicyData) (string, error) {
+// Returns an empty binding and no error if BSF is not available (fallback mode)
+func (s *nbsfService) RegisterPCFBinding(
+	smPolicyData, previousPolicy *pcf_context.UeSmPolicyData,
+) (pcf_context.BsfBinding, error) {
 	// Check if BSF is enabled in configuration
 	if !s.isBSFEnabled() {
 		logger.ConsumerLog.Debugf("BSF integration is disabled in configuration")
-		return "", nil
+		return pcf_context.BsfBinding{}, nil
 	}
 
 	bsfUri, err := s.BSFSelection()
 	if err != nil {
 		logger.ConsumerLog.Warnf("BSF selection failed, continuing without BSF integration: %v", err)
-		return "", nil // Return success with empty binding ID to continue without BSF
+		return pcf_context.BsfBinding{}, nil // Return success with empty binding ID to continue without BSF
 	}
 
-	// Extract data from policy context
-	ctx := smPolicyData.PolicyContext
-	if ctx == nil {
-		return "", fmt.Errorf("policy context is nil")
+	// An accepted update can change the published context while discovery runs.
+	smPolicyData.ReportsMu.Lock()
+	if smPolicyData.PolicyContext == nil {
+		smPolicyData.ReportsMu.Unlock()
+		return pcf_context.BsfBinding{}, fmt.Errorf("policy context is nil")
 	}
+	ctx := *smPolicyData.PolicyContext
+	smPolicyData.ReportsMu.Unlock()
 
 	// Get PCF service information
 	pcfContext := s.consumer.Context()
@@ -145,14 +151,14 @@ func (s *nbsfService) RegisterPCFBinding(smPolicyData *pcf_context.UeSmPolicyDat
 	// Marshal binding request
 	jsonData, err := json.Marshal(binding)
 	if err != nil {
-		return "", fmt.Errorf("failed to marshal binding: %w", err)
+		return pcf_context.BsfBinding{}, fmt.Errorf("failed to marshal binding: %w", err)
 	}
 
 	// Create HTTP request
 	createURL := fmt.Sprintf("%s/nbsf-management/v1/pcfBindings", bsfUri)
 	req, err := http.NewRequestWithContext(context.Background(), "POST", createURL, bytes.NewBuffer(jsonData))
 	if err != nil {
-		return "", fmt.Errorf("failed to create request: %w", err)
+		return pcf_context.BsfBinding{}, fmt.Errorf("failed to create request: %w", err)
 	}
 
 	// Add headers
@@ -161,15 +167,28 @@ func (s *nbsfService) RegisterPCFBinding(smPolicyData *pcf_context.UeSmPolicyDat
 
 	// Add the OAuth2 access token for nbsf-management (3GPP TS 33.501 clause 13.4.1)
 	if err = s.setAccessToken(req); err != nil {
-		return "", err
+		return pcf_context.BsfBinding{}, err
 	}
 
-	// Send request
-	client := s.getHTTPClient()
+	// A 303 identifies an existing resource. Do not follow it and mistake a GET response for creation.
+	client := *s.getHTTPClient()
+	redirect := client.CheckRedirect
+	client.CheckRedirect = func(next *http.Request, via []*http.Request) error {
+		if next.Response.StatusCode == http.StatusSeeOther {
+			return http.ErrUseLastResponse
+		}
+		if redirect != nil {
+			return redirect(next, via)
+		}
+		if len(via) >= 10 {
+			return fmt.Errorf("too many BSF redirects")
+		}
+		return nil
+	}
 	resp, err := client.Do(req)
 	if err != nil {
 		logger.ConsumerLog.Errorf("Failed to register PCF binding in BSF: %v", err)
-		return "", err
+		return pcf_context.BsfBinding{}, err
 	}
 	defer func() {
 		if closeErr := resp.Body.Close(); closeErr != nil {
@@ -177,44 +196,59 @@ func (s *nbsfService) RegisterPCFBinding(smPolicyData *pcf_context.UeSmPolicyDat
 		}
 	}()
 
-	if resp.StatusCode == http.StatusCreated {
-		// Extract binding ID from Location header
-		location := resp.Header.Get("Location")
-		if location != "" {
-			// Extract binding ID from location path like: /nbsf-management/v1/pcfBindings/{bindingId}
-			parts := strings.Split(location, "/")
-			if len(parts) > 0 {
-				bindingId := parts[len(parts)-1]
-				logger.ConsumerLog.Infof("Successfully registered PCF binding in BSF: %s", bindingId)
-				return bindingId, nil
+	if resp.StatusCode == http.StatusCreated || resp.StatusCode == http.StatusSeeOther {
+		location, err := resp.Location()
+		if err != nil {
+			return pcf_context.BsfBinding{}, fmt.Errorf("BSF binding Location: %w", err)
+		}
+		if (location.Scheme != "http" && location.Scheme != "https") || location.Hostname() == "" {
+			return pcf_context.BsfBinding{}, fmt.Errorf("invalid BSF binding Location authority or scheme")
+		}
+		if port := location.Port(); port != "" {
+			number, parseErr := strconv.ParseUint(port, 10, 16)
+			if parseErr != nil || number == 0 {
+				return pcf_context.BsfBinding{}, fmt.Errorf("invalid BSF binding Location port")
 			}
 		}
-		logger.ConsumerLog.Infof("Successfully registered PCF binding in BSF for SUPI: %s, DNN: %s", ctx.Supi, ctx.Dnn)
-		return "", nil // Binding created but ID not extracted
+		path := location.EscapedPath()
+		start := strings.LastIndex(path, "/") + 1
+		prefix, id := path[:start], path[start:]
+		if !strings.HasSuffix(prefix, "/nbsf-management/v1/pcfBindings/") || id == "" {
+			return pcf_context.BsfBinding{}, fmt.Errorf("invalid BSF binding Location")
+		}
+		binding := pcf_context.BsfBinding{ID: id, URI: location.String()}
+		if resp.StatusCode == http.StatusSeeOther {
+			// A replay can confirm this policy's existing binding, never grant a new one.
+			previous := previousPolicy.LoadBsfBinding()
+			if previous != binding {
+				return pcf_context.BsfBinding{}, fmt.Errorf("BSF 303 Location does not match the previous binding")
+			}
+			return previous, nil
+		}
+		return binding, nil
 	}
 
-	return "", fmt.Errorf("unexpected response status: %d", resp.StatusCode)
+	return pcf_context.BsfBinding{}, fmt.Errorf("unexpected response status: %d", resp.StatusCode)
 }
 
 // UpdatePCFBinding updates existing PCF binding in BSF
-// Returns nil (success) if BSF is not available or bindingId is empty (fallback mode)
-func (s *nbsfService) UpdatePCFBinding(bindingId string, smPolicyData *pcf_context.UeSmPolicyData) error {
+// Returns nil (success) if BSF is disabled or the binding is empty (fallback mode)
+func (s *nbsfService) UpdatePCFBinding(smPolicyData *pcf_context.UeSmPolicyData) error {
 	// Check if BSF is enabled in configuration
 	if !s.isBSFEnabled() {
 		logger.ConsumerLog.Debugf("BSF integration is disabled in configuration")
 		return nil
 	}
 
+	binding := smPolicyData.LoadBsfBinding()
 	// If no binding ID, skip BSF update (fallback mode)
-	if bindingId == "" {
+	if binding == (pcf_context.BsfBinding{}) {
 		logger.ConsumerLog.Debugf("No BSF binding ID provided, skipping BSF update")
 		return nil
 	}
 
-	bsfUri, err := s.BSFSelection()
-	if err != nil {
-		logger.ConsumerLog.Warnf("BSF selection failed, skipping BSF update: %v", err)
-		return nil // Return success to continue without BSF
+	if binding.ID == "" || binding.URI == "" {
+		return fmt.Errorf("incomplete BSF binding")
 	}
 
 	// Extract data from policy context for updates
@@ -254,8 +288,7 @@ func (s *nbsfService) UpdatePCFBinding(bindingId string, smPolicyData *pcf_conte
 	}
 
 	// Create HTTP request
-	updateURL := fmt.Sprintf("%s/nbsf-management/v1/pcfBindings/%s", bsfUri, bindingId)
-	req, err := http.NewRequestWithContext(context.Background(), "PATCH", updateURL, bytes.NewBuffer(jsonData))
+	req, err := http.NewRequestWithContext(context.Background(), "PATCH", binding.URI, bytes.NewBuffer(jsonData))
 	if err != nil {
 		return fmt.Errorf("failed to create request: %w", err)
 	}
@@ -283,7 +316,7 @@ func (s *nbsfService) UpdatePCFBinding(bindingId string, smPolicyData *pcf_conte
 	}()
 
 	if resp.StatusCode == http.StatusOK {
-		logger.ConsumerLog.Infof("Successfully updated PCF binding %s in BSF", bindingId)
+		logger.ConsumerLog.Infof("Successfully updated PCF binding %s in BSF", binding.ID)
 		return nil
 	}
 
@@ -291,8 +324,8 @@ func (s *nbsfService) UpdatePCFBinding(bindingId string, smPolicyData *pcf_conte
 }
 
 // DeletePCFBinding removes PCF binding from BSF
-// Returns nil (success) if BSF is not available or bindingId is empty (fallback mode)
-func (s *nbsfService) DeletePCFBinding(bindingId string) error {
+// Returns nil (success) if BSF is disabled or the binding is empty (fallback mode)
+func (s *nbsfService) DeletePCFBinding(binding pcf_context.BsfBinding) error {
 	// Check if BSF is enabled in configuration
 	if !s.isBSFEnabled() {
 		logger.ConsumerLog.Debugf("BSF integration is disabled in configuration")
@@ -300,20 +333,17 @@ func (s *nbsfService) DeletePCFBinding(bindingId string) error {
 	}
 
 	// If no binding ID, skip BSF deletion (fallback mode)
-	if bindingId == "" {
+	if binding == (pcf_context.BsfBinding{}) {
 		logger.ConsumerLog.Debugf("No BSF binding ID provided, skipping BSF deletion")
 		return nil
 	}
 
-	bsfUri, err := s.BSFSelection()
-	if err != nil {
-		logger.ConsumerLog.Warnf("BSF selection failed, skipping BSF deletion: %v", err)
-		return nil // Return success to continue without BSF
+	if binding.ID == "" || binding.URI == "" {
+		return fmt.Errorf("incomplete BSF binding")
 	}
 
 	// Create HTTP request
-	deleteURL := fmt.Sprintf("%s/nbsf-management/v1/pcfBindings/%s", bsfUri, bindingId)
-	req, err := http.NewRequestWithContext(context.Background(), "DELETE", deleteURL, nil)
+	req, err := http.NewRequestWithContext(context.Background(), "DELETE", binding.URI, nil)
 	if err != nil {
 		return fmt.Errorf("failed to create request: %w", err)
 	}
@@ -336,8 +366,8 @@ func (s *nbsfService) DeletePCFBinding(bindingId string) error {
 		}
 	}()
 
-	if resp.StatusCode == http.StatusNoContent || resp.StatusCode == http.StatusNotFound {
-		logger.ConsumerLog.Infof("Successfully deleted PCF binding %s from BSF", bindingId)
+	if resp.StatusCode == http.StatusNoContent {
+		logger.ConsumerLog.Infof("Successfully deleted PCF binding %s from BSF", binding.ID)
 		return nil
 	}
 
